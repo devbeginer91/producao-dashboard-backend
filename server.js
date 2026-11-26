@@ -307,6 +307,8 @@ const initializeDatabase = async () => {
     await db.run(`ALTER TABLE itens_pedidos ADD COLUMN IF NOT EXISTS valorFaturado FLOAT`);
     await db.run(`ALTER TABLE itens_pedidos ADD COLUMN IF NOT EXISTS dataFaturamento TEXT`);
     await db.run(`ALTER TABLE itens_pedidos ADD COLUMN IF NOT EXISTS quantidadeFaturada INTEGER DEFAULT 0`);
+    // Nova data de entrega combinada por item (reprogramação), editável direto na tela do Financeiro.
+    await db.run(`ALTER TABLE itens_pedidos ADD COLUMN IF NOT EXISTS novaPrevisaoEntrega TEXT`);
 
     await db.run(`
       CREATE TABLE IF NOT EXISTS historico_faturamentos (
@@ -1322,6 +1324,7 @@ app.get('/pedidos', async (req, res) => {
           quantidadeFaturada: item.quantidadefaturada || 0,
           valorFaturado: item.valorfaturado,
           dataFaturamento: item.datafaturamento,
+          novaPrevisaoEntrega: item.novaprevisaoentrega || null,
           producao: producaoPorItem.get(item.id) || null,
         }))
       };
@@ -3003,6 +3006,25 @@ app.put('/itens-pedidos/:id/chicote', async (req, res) => {
   } catch (error) {
     console.error('Erro ao vincular chicote:', error.message);
     res.status(500).json({ message: 'Erro ao vincular chicote', error: error.message });
+  }
+});
+
+app.put('/itens-pedidos/:id/nova-previsao', async (req, res) => {
+  const id = parseInt(req.params.id);
+  const { novaPrevisaoEntrega } = req.body;
+  const valor = novaPrevisaoEntrega ? String(novaPrevisaoEntrega) : null;
+  if (valor && !/^\d{4}-\d{2}-\d{2}$/.test(valor)) {
+    return res.status(400).json({ message: 'Data inválida (esperado AAAA-MM-DD)' });
+  }
+  try {
+    const result = await db.run('UPDATE itens_pedidos SET novaPrevisaoEntrega = $1 WHERE id = $2', [valor, id]);
+    if (result.changes === 0) {
+      return res.status(404).json({ message: 'Item de pedido não encontrado' });
+    }
+    res.json({ id, novaPrevisaoEntrega: valor });
+  } catch (error) {
+    console.error('Erro ao salvar nova previsão de entrega:', error.message);
+    res.status(500).json({ message: 'Erro ao salvar nova previsão de entrega', error: error.message });
   }
 });
 
