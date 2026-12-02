@@ -15,6 +15,9 @@
 // Colunas em snake_case: o Postgres devolve nomes sem aspas em minúsculas, então camelCase no
 // SQL vira "razaosocial" no resultado. Com snake_case o mapeamento pra camelCase fica explícito.
 
+const multer = require('multer');
+const { lerNotaFiscal, pontuarSemelhanca } = require('./comprasXml');
+
 const somenteDigitos = (valor) => String(valor || '').replace(/\D/g, '');
 const textoOuNulo = (valor) => {
   const t = String(valor ?? '').trim();
@@ -113,9 +116,44 @@ const inicializarTabelasCompras = async (db) => {
   // Um código de produto do fornecedor aponta pra um item só — é a chave da importação de XML.
   await db.run(`CREATE UNIQUE INDEX IF NOT EXISTS compras_item_fornecedor_codigo_uk
     ON compras_item_fornecedor (fornecedor_id, LOWER(codigo_no_fornecedor)) WHERE codigo_no_fornecedor IS NOT NULL`);
+
+  // ---- Etapa 2: importação de XML ----
+  // Uma linha por NF-e importada. A chave de acesso é única: importar a mesma nota de novo
+  // é recusado, pra não duplicar histórico de preço.
+  await db.run(`
+    CREATE TABLE IF NOT EXISTS compras_notas (
+      id SERIAL PRIMARY KEY,
+      chave TEXT NOT NULL UNIQUE,
+      numero TEXT,
+      serie TEXT,
+      data_emissao TEXT,
+      fornecedor_id INTEGER REFERENCES compras_fornecedores(id),
+      valor_total NUMERIC(14, 2),
+      nome_arquivo TEXT,
+      xml TEXT,
+      importado_em TEXT NOT NULL
+    )
+  `);
+  // Histórico de preço: uma linha por produto de cada nota importada.
+  await db.run(`
+    CREATE TABLE IF NOT EXISTS compras_historico_precos (
+      id SERIAL PRIMARY KEY,
+      item_id INTEGER NOT NULL REFERENCES compras_itens(id) ON DELETE CASCADE,
+      fornecedor_id INTEGER REFERENCES compras_fornecedores(id),
+      nota_id INTEGER REFERENCES compras_notas(id) ON DELETE CASCADE,
+      codigo_no_fornecedor TEXT,
+      descricao_na_nota TEXT,
+      unidade TEXT,
+      quantidade NUMERIC(14, 4),
+      valor_unitario NUMERIC(14, 6),
+      valor_total NUMERIC(14, 2),
+      data_compra TEXT
+    )
+  `);
+  await db.run(`CREATE INDEX IF NOT EXISTS compras_historico_item_idx ON compras_historico_precos (item_id, data_compra)`);
 };
 
-const registrarCompras = (app, { db, formatDateToLocalISO }) => {
+const registrarCompras = (app, { db, pool, formatDateToLocalISO }) => {
   inicializarTabelasCompras(db).catch((err) => console.error('Erro ao criar tabelas de compras:', err.message));
 
   const agora = (ctx) => formatDateToLocalISO(new Date(), ctx);
@@ -300,7 +338,28 @@ const registrarCompras = (app, { db, formatDateToLocalISO }) => {
          WHERE v.item_id = $1 ORDER BY COALESCE(f.nome_fantasia, f.razao_social)`,
         [id]
       );
+      const historico = await db.all(
+        `SELECT h.data_compra, h.quantidade, h.unidade, h.valor_unitario, h.valor_total, h.descricao_na_nota,
+                n.numero AS nota_numero, f.razao_social, f.nome_fantasia
+         FROM compras_historico_precos h
+         LEFT JOIN compras_notas n ON n.id = h.nota_id
+         LEFT JOIN compras_fornecedores f ON f.id = h.fornecedor_id
+         WHERE h.item_id = $1
+         ORDER BY h.data_compra DESC, h.id DESC
+         LIMIT 50`,
+        [id]
+      );
       res.json({
+        historicoPrecos: historico.map((h) => ({
+          dataCompra: h.data_compra,
+          quantidade: h.quantidade == null ? null : Number(h.quantidade),
+          unidade: h.unidade,
+          valorUnitario: h.valor_unitario == null ? null : Number(h.valor_unitario),
+          valorTotal: h.valor_total == null ? null : Number(h.valor_total),
+          descricaoNaNota: h.descricao_na_nota,
+          notaNumero: h.nota_numero,
+          fornecedor: h.nome_fantasia || h.razao_social,
+        })),
         ...mapearItem(item),
         fornecedores: fornecedores.map((f) => ({
           id: f.id, razaoSocial: f.razao_social, nomeFantasia: f.nome_fantasia, cnpj: f.cnpj,
@@ -390,6 +449,251 @@ const registrarCompras = (app, { db, formatDateToLocalISO }) => {
       res.json({ ok: true });
     } catch (error) {
       erro500(res, 'Erro ao desvincular fornecedor', error);
+    }
+  });
+
+  registrarImportacaoXml(app, { db, pool, agora, erro500 });
+};
+
+// ---------- Etapa 2: importação de XML de NF-e de compra ----------
+//
+// Duas fases, as duas recebem os MESMOS arquivos (multipart, campo "arquivos"):
+//  1. POST /compras/xml/analisar: lê as notas e devolve, sem gravar nada, como cada uma seria
+//     importada — fornecedor novo ou existente (pelo CNPJ), nota já importada (pela chave), e
+//     pra cada produto: item já reconhecido (CNPJ + código do produto no fornecedor) ou
+//     sugestões de itens parecidos (mesmo NCM / descrição).
+//  2. POST /compras/xml/importar: recebe os arquivos de novo + o campo "decisoes" (JSON) com o
+//     que a pessoa escolheu pra cada produto, e grava tudo numa transação por nota.
+// Os arquivos são reenviados (em vez de o frontend mandar os dados já lidos) pra o servidor
+// nunca gravar dado que ele mesmo não leu do XML.
+const uploadXml = multer({ storage: multer.memoryStorage(), limits: { fileSize: 5 * 1024 * 1024, files: 200 } });
+
+const lerArquivos = (files) =>
+  (files || []).map((f) => {
+    try {
+      return { arquivo: f.originalname, xml: f.buffer.toString('utf8'), nota: lerNotaFiscal(f.buffer.toString('utf8')) };
+    } catch (e) {
+      return { arquivo: f.originalname, erro: e.message };
+    }
+  });
+
+const registrarImportacaoXml = (app, { db, pool, agora, erro500 }) => {
+  const montarAnalise = async (lidos) => {
+    const fornecedores = await db.all('SELECT id, cnpj, razao_social, nome_fantasia FROM compras_fornecedores WHERE cnpj IS NOT NULL');
+    const fornecedorPorCnpj = new Map(fornecedores.map((f) => [f.cnpj, f]));
+    const itens = await db.all('SELECT id, codigo, descricao, ncm, unidade FROM compras_itens WHERE ativo = true');
+    const itemPorId = new Map(itens.map((i) => [i.id, i]));
+    const vinculos = await db.all('SELECT item_id, fornecedor_id, codigo_no_fornecedor FROM compras_item_fornecedor WHERE codigo_no_fornecedor IS NOT NULL');
+    const itemPorCodigo = new Map(vinculos.map((v) => [`${v.fornecedor_id}::${v.codigo_no_fornecedor.toLowerCase()}`, v.item_id]));
+    const chaves = lidos.filter((l) => l.nota).map((l) => l.nota.chave);
+    const jaImportadas = chaves.length
+      ? new Set((await db.all(
+          `SELECT chave FROM compras_notas WHERE chave IN (${chaves.map((_, i) => `$${i + 1}`).join(', ')})`,
+          chaves
+        )).map((n) => n.chave))
+      : new Set();
+    const vistasNesteEnvio = new Set();
+
+    return lidos.map(({ arquivo, nota, erro }) => {
+      if (erro) return { arquivo, erro };
+      const existente = nota.fornecedor.cnpj ? fornecedorPorCnpj.get(nota.fornecedor.cnpj) : null;
+      const duplicadaNoEnvio = vistasNesteEnvio.has(nota.chave);
+      vistasNesteEnvio.add(nota.chave);
+      return {
+        arquivo,
+        chave: nota.chave,
+        numero: nota.numero,
+        serie: nota.serie,
+        dataEmissao: nota.dataEmissao,
+        naturezaOperacao: nota.naturezaOperacao,
+        valorTotal: nota.valorTotal,
+        autorizada: nota.autorizada,
+        jaImportada: jaImportadas.has(nota.chave),
+        duplicadaNoEnvio,
+        destinatario: nota.destinatario,
+        fornecedor: {
+          ...nota.fornecedor,
+          existenteId: existente?.id || null,
+          existenteNome: existente ? existente.nome_fantasia || existente.razao_social : null,
+        },
+        itens: nota.itens.map((p) => {
+          const itemId = existente && p.codigo ? itemPorCodigo.get(`${existente.id}::${p.codigo.toLowerCase()}`) : null;
+          const reconhecido = itemId ? itemPorId.get(itemId) : null;
+          const sugestoes = reconhecido
+            ? []
+            : itens
+                .map((i) => ({ i, pontos: pontuarSemelhanca(p, i) }))
+                .filter((x) => x.pontos >= 0.3)
+                .sort((a, b) => b.pontos - a.pontos)
+                .slice(0, 5)
+                .map(({ i }) => ({ id: i.id, descricao: i.descricao, codigo: i.codigo, ncm: i.ncm }));
+          return {
+            ...p,
+            itemReconhecido: reconhecido ? { id: reconhecido.id, descricao: reconhecido.descricao, codigo: reconhecido.codigo } : null,
+            sugestoes,
+          };
+        }),
+      };
+    });
+  };
+
+  app.post('/compras/xml/analisar', uploadXml.array('arquivos'), async (req, res) => {
+    try {
+      const lidos = lerArquivos(req.files);
+      if (lidos.length === 0) return res.status(400).json({ message: 'Envie ao menos um arquivo XML.' });
+      res.json({ notas: await montarAnalise(lidos) });
+    } catch (error) {
+      erro500(res, 'Erro ao analisar XML', error);
+    }
+  });
+
+  app.post('/compras/xml/importar', uploadXml.array('arquivos'), async (req, res) => {
+    let decisoes;
+    try {
+      decisoes = JSON.parse(req.body?.decisoes || '{}');
+    } catch {
+      return res.status(400).json({ message: 'Decisões inválidas.' });
+    }
+    const lidos = lerArquivos(req.files);
+    if (lidos.length === 0) return res.status(400).json({ message: 'Envie ao menos um arquivo XML.' });
+
+    const resultado = [];
+    let analise;
+    try {
+      analise = await montarAnalise(lidos);
+    } catch (error) {
+      return erro500(res, 'Erro ao importar XML', error);
+    }
+
+    for (let idx = 0; idx < analise.length; idx += 1) {
+      const nota = analise[idx];
+      const { xml } = lidos[idx];
+      if (nota.erro) { resultado.push({ arquivo: nota.arquivo, status: 'erro', mensagem: nota.erro }); continue; }
+      if (nota.jaImportada || nota.duplicadaNoEnvio) {
+        resultado.push({ arquivo: nota.arquivo, numero: nota.numero, status: 'ignorada', mensagem: 'Nota já importada antes.' });
+        continue;
+      }
+      const decisoesNota = decisoes[nota.chave] || {};
+      const client = await pool.connect();
+      try {
+        await client.query('BEGIN');
+        const t = agora('importar-xml');
+
+        // Fornecedor: usa o existente (pelo CNPJ) e só completa campos vazios; senão cria.
+        let fornecedorId = nota.fornecedor.existenteId;
+        const f = nota.fornecedor;
+        if (fornecedorId) {
+          await client.query(
+            `UPDATE compras_fornecedores SET
+               nome_fantasia = COALESCE(nome_fantasia, $1), telefone = COALESCE(telefone, $2),
+               cidade = COALESCE(cidade, $3), uf = COALESCE(uf, $4)
+             WHERE id = $5`,
+            [f.nomeFantasia, f.telefone, f.cidade, f.uf, fornecedorId]
+          );
+        } else {
+          const novo = await client.query(
+            `INSERT INTO compras_fornecedores (cnpj, razao_social, nome_fantasia, telefone, cidade, uf, criado_em, atualizado_em)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $7) RETURNING id`,
+            [f.cnpj, f.razaoSocial || '(sem nome na nota)', f.nomeFantasia, f.telefone, f.cidade, f.uf, t]
+          );
+          fornecedorId = novo.rows[0].id;
+        }
+
+        const notaRow = await client.query(
+          `INSERT INTO compras_notas (chave, numero, serie, data_emissao, fornecedor_id, valor_total, nome_arquivo, xml, importado_em)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING id`,
+          [nota.chave, nota.numero, nota.serie, nota.dataEmissao, fornecedorId, nota.valorTotal, nota.arquivo, xml, t]
+        );
+        const notaId = notaRow.rows[0].id;
+
+        let criados = 0, vinculados = 0, ignorados = 0;
+        for (const p of nota.itens) {
+          // Padrão: se o produto já é reconhecido, vincula a ele; senão cria item novo.
+          const d = decisoesNota[p.nItem] || (p.itemReconhecido ? { acao: 'vincular', itemId: p.itemReconhecido.id } : { acao: 'criar' });
+          if (d.acao === 'ignorar') { ignorados += 1; continue; }
+
+          let itemId;
+          if (d.acao === 'vincular') {
+            itemId = parseInt(d.itemId, 10);
+            const existe = await client.query('SELECT id FROM compras_itens WHERE id = $1', [itemId]);
+            if (!existe.rows[0]) throw new Error(`Item escolhido pro produto "${p.descricao}" não existe mais.`);
+            vinculados += 1;
+          } else {
+            const novoItem = await client.query(
+              `INSERT INTO compras_itens (descricao, unidade, ncm, criado_em, atualizado_em)
+               VALUES ($1, $2, $3, $4, $4) RETURNING id`,
+              [p.descricao || '(sem descrição na nota)', p.unidade, p.ncm, t]
+            );
+            itemId = novoItem.rows[0].id;
+            criados += 1;
+          }
+
+          // Vínculo item ↔ fornecedor com o código do produto na nota. Se esse código estava
+          // ligado a OUTRO item desse fornecedor, a pessoa escolheu trocar: move o código.
+          if (p.codigo) {
+            await client.query(
+              `DELETE FROM compras_item_fornecedor
+               WHERE fornecedor_id = $1 AND LOWER(codigo_no_fornecedor) = LOWER($2) AND item_id <> $3`,
+              [fornecedorId, p.codigo, itemId]
+            );
+          }
+          await client.query(
+            `INSERT INTO compras_item_fornecedor (item_id, fornecedor_id, codigo_no_fornecedor, criado_em)
+             VALUES ($1, $2, $3, $4)
+             ON CONFLICT (item_id, fornecedor_id) DO UPDATE SET codigo_no_fornecedor = COALESCE(EXCLUDED.codigo_no_fornecedor, compras_item_fornecedor.codigo_no_fornecedor)`,
+            [itemId, fornecedorId, p.codigo, t]
+          );
+
+          await client.query(
+            `INSERT INTO compras_historico_precos (item_id, fornecedor_id, nota_id, codigo_no_fornecedor, descricao_na_nota,
+               unidade, quantidade, valor_unitario, valor_total, data_compra)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+            [itemId, fornecedorId, notaId, p.codigo, p.descricao, p.unidade, p.quantidade, p.valorUnitario, p.valorTotal, nota.dataEmissao]
+          );
+          // Último preço pago: só atualiza se essa compra não for mais antiga que a já registrada
+          // (importar uma nota velha depois de uma nova não pode "voltar" o preço).
+          await client.query(
+            `UPDATE compras_itens SET ultimo_preco = $1, data_ultima_compra = $2
+             WHERE id = $3 AND (data_ultima_compra IS NULL OR data_ultima_compra <= $2)`,
+            [p.valorUnitario, nota.dataEmissao, itemId]
+          );
+        }
+
+        await client.query('COMMIT');
+        resultado.push({
+          arquivo: nota.arquivo, numero: nota.numero, status: 'importada',
+          fornecedorNovo: !nota.fornecedor.existenteId, itensCriados: criados, itensVinculados: vinculados, itensIgnorados: ignorados,
+        });
+      } catch (error) {
+        await client.query('ROLLBACK').catch(() => {});
+        console.error('Erro ao importar nota', nota.chave, error.message);
+        resultado.push({ arquivo: nota.arquivo, numero: nota.numero, status: 'erro', mensagem: error.message });
+      } finally {
+        client.release();
+      }
+    }
+    res.json({ resultado });
+  });
+
+  // Notas já importadas (mais recentes primeiro), pra conferência.
+  app.get('/compras/notas', async (req, res) => {
+    try {
+      const notas = await db.all(
+        `SELECT n.id, n.chave, n.numero, n.serie, n.data_emissao, n.valor_total, n.nome_arquivo, n.importado_em,
+                f.razao_social, f.nome_fantasia
+         FROM compras_notas n LEFT JOIN compras_fornecedores f ON f.id = n.fornecedor_id
+         ORDER BY n.data_emissao DESC, n.id DESC
+         LIMIT 200`
+      );
+      const contagens = await db.all('SELECT nota_id, COUNT(*) AS qtd FROM compras_historico_precos GROUP BY nota_id');
+      const qtdPorNota = new Map(contagens.map((c) => [c.nota_id, Number(c.qtd)]));
+      res.json(notas.map((n) => ({
+        id: n.id, chave: n.chave, numero: n.numero, serie: n.serie, dataEmissao: n.data_emissao,
+        valorTotal: n.valor_total == null ? null : Number(n.valor_total), nomeArquivo: n.nome_arquivo,
+        importadoEm: n.importado_em, fornecedor: n.nome_fantasia || n.razao_social, qtdItens: qtdPorNota.get(n.id) || 0,
+      })));
+    } catch (error) {
+      erro500(res, 'Erro ao listar notas', error);
     }
   });
 };
