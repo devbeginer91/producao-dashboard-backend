@@ -168,9 +168,41 @@ const inicializarTabelasCompras = async (db) => {
     )
   `);
   await db.run(`CREATE INDEX IF NOT EXISTS compras_solicitacoes_status_idx ON compras_solicitacoes (status)`);
+
+  // ---- Etapa 4: cotações por e-mail ----
+  // Um ENVIO = um e-mail pra um fornecedor, que pode cobrir VÁRIAS solicitações (ex.: 3 cabos
+  // pro mesmo fornecedor de cabos vão num e-mail só). O código do envio vai no assunto
+  // ([COT-000045]) e o Message-ID fica guardado: são as duas formas de a etapa 5 casar a
+  // resposta com o envio certo. Dentro do e-mail, cada item tem a referência da solicitação
+  // (S000123), pra IA saber de qual item é cada preço.
+  await db.run(`
+    CREATE TABLE IF NOT EXISTS compras_cotacao_envios (
+      id SERIAL PRIMARY KEY,
+      codigo TEXT UNIQUE,
+      fornecedor_id INTEGER NOT NULL REFERENCES compras_fornecedores(id),
+      email_destino TEXT NOT NULL,
+      assunto TEXT,
+      corpo TEXT,
+      message_id TEXT,
+      status TEXT NOT NULL,
+      erro TEXT,
+      enviado_em TEXT NOT NULL
+    )
+  `);
+  // Uma linha por solicitação + fornecedor: diz em qual envio aquele item foi cotado com
+  // aquele fornecedor. A etapa 5 grava aqui o preço/prazo respondido pra cada item.
+  await db.run(`
+    CREATE TABLE IF NOT EXISTS compras_cotacoes (
+      id SERIAL PRIMARY KEY,
+      solicitacao_id INTEGER NOT NULL REFERENCES compras_solicitacoes(id),
+      fornecedor_id INTEGER NOT NULL REFERENCES compras_fornecedores(id),
+      envio_id INTEGER NOT NULL REFERENCES compras_cotacao_envios(id),
+      UNIQUE (solicitacao_id, fornecedor_id)
+    )
+  `);
 };
 
-const registrarCompras = (app, { db, pool, formatDateToLocalISO }) => {
+const registrarCompras = (app, { db, pool, formatDateToLocalISO, transporter, emailRemetente }) => {
   inicializarTabelasCompras(db).catch((err) => console.error('Erro ao criar tabelas de compras:', err.message));
 
   const agora = (ctx) => formatDateToLocalISO(new Date(), ctx);
@@ -471,6 +503,7 @@ const registrarCompras = (app, { db, pool, formatDateToLocalISO }) => {
 
   registrarImportacaoXml(app, { db, pool, agora, erro500 });
   registrarSolicitacoes(app, { db, agora, erro500 });
+  registrarCotacoes(app, { db, agora, erro500, transporter, emailRemetente });
 };
 
 // ---------- Etapa 2: importação de XML de NF-e de compra ----------
@@ -839,4 +872,227 @@ const registrarSolicitacoes = (app, { db, agora, erro500 }) => {
   });
 };
 
-module.exports = { registrarCompras, inicializarTabelasCompras, STATUS_SOLICITACAO };
+// ---------- Etapa 4: envio da cotação por e-mail (em lote) ----------
+// A pessoa marca VÁRIAS solicitações e o app agrupa por fornecedor: cada fornecedor recebe UM
+// e-mail só, com todos os itens marcados que ele vende (ex.: terminal fêmea 6,3 + terminal
+// positive lock num e-mail pro fornecedor de terminais). Nunca em cópia: um fornecedor não vê
+// o outro. Cada item vem numerado e com a referência da solicitação (S000123) e campos de preço
+// e prazo próprios; pagamento/frete/validade vêm uma vez só no fim. As observações das
+// solicitações são internas e NÃO vão no e-mail.
+const NOME_EMPRESA = 'DCA Chicotes Elétricos';
+const ABERTAS_PRA_COTACAO = ['aguardando_cotacao', 'em_cotacao'];
+
+const codigoEnvio = (envioId) => `COT-${String(envioId).padStart(6, '0')}`;
+const referenciaSolicitacao = (solicitacaoId) => `S${String(solicitacaoId).padStart(6, '0')}`;
+
+const formatarQuantidade = (n) => Number(n).toLocaleString('pt-BR', { maximumFractionDigits: 4 });
+const formatarDataBr = (iso) => {
+  const [a, m, d] = String(iso || '').slice(0, 10).split('-');
+  return a && m && d ? `${d}/${m}/${a}` : String(iso || '');
+};
+
+// itens: [{ solicitacao, item, codigoNoFornecedor }]
+const montarEmailCotacao = ({ codigo, fornecedor, itens }) => {
+  const resumo = itens.length === 1 ? itens[0].item.descricao : `${itens.length} itens`;
+  const assunto = `[${codigo}] Cotação ${NOME_EMPRESA} – ${resumo}`;
+  const blocos = itens.map(({ solicitacao, item, codigoNoFornecedor }, i) => [
+    `ITEM ${i + 1} — Ref. ${referenciaSolicitacao(solicitacao.id)}`,
+    `Produto: ${item.descricao}`,
+    codigoNoFornecedor ? `Seu código: ${codigoNoFornecedor}` : null,
+    item.especificacao ? `Especificação: ${item.especificacao}` : null,
+    `Quantidade: ${formatarQuantidade(solicitacao.quantidade)}${item.unidade ? ` ${item.unidade}` : ''}`,
+    `Precisamos até: ${formatarDataBr(solicitacao.data_necessidade)}`,
+    'Preço unitário (R$):',
+    'Prazo de entrega (dias):',
+  ].filter(Boolean).join('\n'));
+  const corpo = [
+    `Prezado(a) ${fornecedor.contato || fornecedor.nome_fantasia || fornecedor.razao_social},`,
+    '',
+    `A ${NOME_EMPRESA} solicita cotação para ${itens.length === 1 ? 'o item abaixo' : `os ${itens.length} itens abaixo`}.`,
+    `Por favor, RESPONDA ESTE E-MAIL mantendo o assunto e preencha os campos de ${itens.length === 1 ? 'preço e prazo' : 'cada item'}:`,
+    '',
+    blocos.join('\n\n'),
+    '',
+    'CONDIÇÕES GERAIS',
+    'Condição de pagamento:',
+    'Frete (CIF ou FOB):',
+    'Validade da proposta:',
+    'Observações:',
+    '',
+    `Código da cotação: ${codigo}`,
+    '',
+    'Atenciosamente,',
+    `Setor de Compras — ${NOME_EMPRESA}`,
+  ].join('\n');
+  return { assunto, corpo };
+};
+
+const registrarCotacoes = (app, { db, agora, erro500, transporter, emailRemetente }) => {
+  // Monta o plano de envio: pra cada fornecedor ligado a algum item das solicitações escolhidas,
+  // quais itens ele vai receber agora e quais já recebeu antes (esses não são repetidos).
+  const montarPlano = async (solicitacaoIds) => {
+    const ids = [...new Set((solicitacaoIds || []).map(Number).filter(Boolean))];
+    if (ids.length === 0) return { erro: 'Escolha ao menos uma solicitação.' };
+    const marcadores = ids.map((_, i) => `$${i + 1}`).join(', ');
+    const solicitacoes = await db.all(`SELECT * FROM compras_solicitacoes WHERE id IN (${marcadores}) ORDER BY id`, ids);
+    if (solicitacoes.length !== ids.length) return { erro: 'Alguma solicitação escolhida não existe mais.', status: 404 };
+    const fechadas = solicitacoes.filter((s) => !ABERTAS_PRA_COTACAO.includes(s.status));
+    if (fechadas.length) {
+      return { erro: `Solicitação ${fechadas.map((s) => `#${s.id}`).join(', ')} não está mais aberta pra cotação.`, status: 409 };
+    }
+    const itemIds = [...new Set(solicitacoes.map((s) => s.item_id))];
+    const itens = await db.all(`SELECT * FROM compras_itens WHERE id IN (${itemIds.map((_, i) => `$${i + 1}`).join(', ')})`, itemIds);
+    const itemPorId = new Map(itens.map((i) => [i.id, i]));
+    const vinculos = await db.all(
+      `SELECT v.item_id, v.codigo_no_fornecedor, f.*
+       FROM compras_item_fornecedor v JOIN compras_fornecedores f ON f.id = v.fornecedor_id
+       WHERE v.item_id IN (${itemIds.map((_, i) => `$${i + 1}`).join(', ')})`,
+      itemIds
+    );
+    const jaCotadas = await db.all(
+      `SELECT c.solicitacao_id, c.fornecedor_id, e.status, e.enviado_em, e.codigo
+       FROM compras_cotacoes c JOIN compras_cotacao_envios e ON e.id = c.envio_id
+       WHERE c.solicitacao_id IN (${marcadores})`,
+      ids
+    );
+    const recebida = new Map(jaCotadas.filter((c) => c.status === 'enviada').map((c) => [`${c.solicitacao_id}::${c.fornecedor_id}`, c]));
+
+    const porFornecedor = new Map();
+    for (const s of solicitacoes) {
+      for (const v of vinculos.filter((x) => x.item_id === s.item_id)) {
+        if (!porFornecedor.has(v.id)) porFornecedor.set(v.id, { fornecedor: v, itens: [], jaRecebidos: [] });
+        const grupo = porFornecedor.get(v.id);
+        const entrada = { solicitacao: s, item: itemPorId.get(s.item_id), codigoNoFornecedor: v.codigo_no_fornecedor };
+        const anterior = recebida.get(`${s.id}::${v.id}`);
+        if (anterior) grupo.jaRecebidos.push({ ...entrada, envio: anterior });
+        else grupo.itens.push(entrada);
+      }
+    }
+    const grupos = [...porFornecedor.values()].sort((a, b) =>
+      (a.fornecedor.nome_fantasia || a.fornecedor.razao_social).localeCompare(b.fornecedor.nome_fantasia || b.fornecedor.razao_social, 'pt-BR')
+    );
+    const semFornecedor = solicitacoes
+      .filter((s) => !vinculos.some((v) => v.item_id === s.item_id && v.ativo && v.email))
+      .map((s) => ({ id: s.id, descricao: itemPorId.get(s.item_id)?.descricao }));
+    return { solicitacoes, grupos, semFornecedor };
+  };
+
+  const motivoBloqueio = (g) => {
+    if (!g.fornecedor.ativo) return 'Fornecedor inativo';
+    if (!g.fornecedor.email) return 'Sem e-mail cadastrado';
+    if (g.itens.length === 0) return 'Já recebeu todos esses itens';
+    return null;
+  };
+
+  const resumoItem = ({ solicitacao, item }) => ({
+    solicitacaoId: solicitacao.id,
+    referencia: referenciaSolicitacao(solicitacao.id),
+    descricao: item.descricao,
+    quantidade: Number(solicitacao.quantidade),
+    unidade: item.unidade,
+  });
+
+  app.post('/compras/cotacoes/previa', async (req, res) => {
+    try {
+      const plano = await montarPlano(req.body?.solicitacaoIds);
+      if (plano.erro) return res.status(plano.status || 400).json({ message: plano.erro });
+      res.json({
+        remetente: emailRemetente || null,
+        semFornecedor: plano.semFornecedor,
+        fornecedores: plano.grupos.map((g) => {
+          const motivo = motivoBloqueio(g);
+          return {
+            id: g.fornecedor.id,
+            nome: g.fornecedor.nome_fantasia || g.fornecedor.razao_social,
+            email: g.fornecedor.email,
+            podeEnviar: !motivo,
+            motivo,
+            itens: g.itens.map(resumoItem),
+            jaRecebidos: g.jaRecebidos.map((x) => ({ ...resumoItem(x), codigo: x.envio.codigo, enviadoEm: x.envio.enviado_em })),
+            // Prévia com o código que ESSE envio vai ter só é conhecida ao enviar; mostra o formato.
+            previa: g.itens.length ? montarEmailCotacao({ codigo: 'COT-XXXXXX', fornecedor: g.fornecedor, itens: g.itens }) : null,
+          };
+        }),
+      });
+    } catch (error) {
+      erro500(res, 'Erro ao montar cotação', error);
+    }
+  });
+
+  app.post('/compras/cotacoes/enviar', async (req, res) => {
+    try {
+      if (!transporter || !emailRemetente) {
+        return res.status(503).json({ message: 'E-mail do app não configurado (EMAIL_USER/EMAIL_PASS).' });
+      }
+      const plano = await montarPlano(req.body?.solicitacaoIds);
+      if (plano.erro) return res.status(plano.status || 400).json({ message: plano.erro });
+      const escolhidos = Array.isArray(req.body?.fornecedorIds) ? req.body.fornecedorIds.map(Number) : null;
+      const alvos = plano.grupos.filter((g) => !motivoBloqueio(g) && (!escolhidos || escolhidos.includes(g.fornecedor.id)));
+      if (alvos.length === 0) {
+        return res.status(400).json({ message: 'Nenhum fornecedor apto a receber (precisa estar ativo, ter e-mail e ter algum item ainda não cotado).' });
+      }
+
+      const resultado = [];
+      const solicitacoesComEnvio = new Set();
+      for (const g of alvos) {
+        const f = g.fornecedor;
+        // Cria o envio primeiro pra ter o id -> código (COT-000045) que vai no assunto.
+        const envio = await db.get(
+          `INSERT INTO compras_cotacao_envios (fornecedor_id, email_destino, status, enviado_em)
+           VALUES ($1, $2, 'enviando', $3) RETURNING id`,
+          [f.id, f.email, agora('enviar-cotacao')]
+        );
+        const codigo = codigoEnvio(envio.id);
+        const { assunto, corpo } = montarEmailCotacao({ codigo, fornecedor: f, itens: g.itens });
+        let status = 'enviada', erro = null, messageId = null;
+        try {
+          const info = await transporter.sendMail({
+            from: `"Compras ${NOME_EMPRESA}" <${emailRemetente}>`,
+            replyTo: emailRemetente,
+            to: f.email,
+            subject: assunto,
+            text: corpo,
+            headers: { 'X-DCA-Cotacao': codigo },
+          });
+          messageId = info?.messageId || null;
+        } catch (e) {
+          status = 'erro';
+          erro = e.message;
+          console.error(`Erro ao enviar cotação ${codigo}:`, e.message);
+        }
+        await db.run(
+          `UPDATE compras_cotacao_envios SET codigo = $1, assunto = $2, corpo = $3, message_id = $4, status = $5, erro = $6
+           WHERE id = $7`,
+          [codigo, assunto, corpo, messageId, status, erro, envio.id]
+        );
+        // Liga cada item a este envio. Se uma tentativa anterior tinha falhado, aponta pra nova.
+        for (const { solicitacao } of g.itens) {
+          await db.run(
+            `INSERT INTO compras_cotacoes (solicitacao_id, fornecedor_id, envio_id) VALUES ($1, $2, $3)
+             ON CONFLICT (solicitacao_id, fornecedor_id) DO UPDATE SET envio_id = EXCLUDED.envio_id`,
+            [solicitacao.id, f.id, envio.id]
+          );
+          if (status === 'enviada') solicitacoesComEnvio.add(solicitacao.id);
+        }
+        resultado.push({
+          fornecedorId: f.id, nome: f.nome_fantasia || f.razao_social, email: f.email,
+          codigo, status, erro, itens: g.itens.map(resumoItem),
+        });
+      }
+
+      for (const id of solicitacoesComEnvio) {
+        await db.run(
+          "UPDATE compras_solicitacoes SET status = 'em_cotacao', atualizado_em = $1 WHERE id = $2 AND status = 'aguardando_cotacao'",
+          [agora('enviar-cotacao'), id]
+        );
+      }
+      const enviados = resultado.filter((r) => r.status === 'enviada').length;
+      res.json({ enviados, falhas: resultado.length - enviados, resultado });
+    } catch (error) {
+      erro500(res, 'Erro ao enviar cotação', error);
+    }
+  });
+};
+
+
+module.exports = { registrarCompras, inicializarTabelasCompras, STATUS_SOLICITACAO, montarEmailCotacao, codigoEnvio };
