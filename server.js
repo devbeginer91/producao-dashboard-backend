@@ -2979,6 +2979,72 @@ app.delete('/etapas-chicote/:id', async (req, res) => {
   }
 });
 
+// Exclui TODAS as etapas de um chicote. Cuidado: execucoes_etapa tem ON DELETE CASCADE na
+// etapa, então apagar as etapas apaga junto o histórico de tempos dos colaboradores. Por isso:
+// - se alguma etapa está em andamento agora, recusa (alguém está produzindo);
+// - se existe histórico de execuções, responde 409 com a contagem e só apaga quando o
+//   frontend reenviar com ?incluirHistorico=true (depois de uma segunda confirmação).
+app.delete('/chicotes/:id/etapas', async (req, res) => {
+  const chicoteId = parseInt(req.params.id);
+  const incluirHistorico = req.query.incluirHistorico === 'true';
+  try {
+    const chicote = await db.get('SELECT id FROM chicotes WHERE id = $1', [chicoteId]);
+    if (!chicote) {
+      return res.status(404).json({ message: 'Chicote não encontrado' });
+    }
+    const contagem = await db.get(
+      `SELECT
+         (SELECT COUNT(*) FROM etapas_chicote WHERE chicote_id = $1) AS totalEtapas,
+         COUNT(ex.id) AS totalExecucoes,
+         COUNT(ex.id) FILTER (WHERE ex.status = 'em_andamento') AS emAndamento
+       FROM execucoes_etapa ex
+       JOIN etapas_chicote e ON e.id = ex.etapa_chicote_id
+       WHERE e.chicote_id = $1`,
+      [chicoteId]
+    );
+    const totalEtapas = Number(contagem.totaletapas) || 0;
+    const totalExecucoes = Number(contagem.totalexecucoes) || 0;
+    const emAndamento = Number(contagem.emandamento) || 0;
+
+    if (totalEtapas === 0) {
+      return res.json({ removidas: 0 });
+    }
+    if (emAndamento > 0) {
+      return res.status(409).json({
+        message: `Não dá pra excluir: ${emAndamento} etapa(s) desse chicote estão em andamento agora. Conclua ou pause antes.`,
+        emAndamento,
+      });
+    }
+    if (totalExecucoes > 0 && !incluirHistorico) {
+      return res.status(409).json({
+        message: 'Esse chicote tem histórico de execuções que será apagado junto.',
+        requerConfirmacaoHistorico: true,
+        totalEtapas,
+        totalExecucoes,
+      });
+    }
+
+    // A trava de "em andamento" vai também no próprio DELETE, pra não apagar se alguém
+    // iniciou uma etapa entre a contagem acima e agora.
+    const resultado = await db.run(
+      `DELETE FROM etapas_chicote WHERE chicote_id = $1
+       AND NOT EXISTS (
+         SELECT 1 FROM execucoes_etapa ex
+         JOIN etapas_chicote e ON e.id = ex.etapa_chicote_id
+         WHERE e.chicote_id = $1 AND ex.status = 'em_andamento'
+       )`,
+      [chicoteId]
+    );
+    if (resultado.changes === 0) {
+      return res.status(409).json({ message: 'Uma etapa desse chicote acabou de ser iniciada. Tente de novo depois.' });
+    }
+    res.json({ removidas: resultado.changes, execucoesRemovidas: totalExecucoes });
+  } catch (error) {
+    console.error('Erro ao excluir todas as etapas:', error.message);
+    res.status(500).json({ message: 'Erro ao excluir etapas', error: error.message });
+  }
+});
+
 // Rotina de carga inicial: garante que todo item de pedido novo/andamento
 // já tenha um chicote correspondente (criando um vazio se ainda não existir
 // nenhum pra aquele cliente+código). Idempotente — só mexe em itens sem
