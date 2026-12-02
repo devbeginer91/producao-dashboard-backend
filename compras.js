@@ -151,6 +151,23 @@ const inicializarTabelasCompras = async (db) => {
     )
   `);
   await db.run(`CREATE INDEX IF NOT EXISTS compras_historico_item_idx ON compras_historico_precos (item_id, data_compra)`);
+
+  // ---- Etapa 3: solicitações de compra (um item por solicitação) ----
+  // status: aguardando_cotacao -> (etapa 4) em_cotacao -> (etapa 5) cotada -> comprada; ou cancelada.
+  await db.run(`
+    CREATE TABLE IF NOT EXISTS compras_solicitacoes (
+      id SERIAL PRIMARY KEY,
+      item_id INTEGER NOT NULL REFERENCES compras_itens(id),
+      quantidade NUMERIC(14, 4) NOT NULL,
+      data_necessidade TEXT NOT NULL,
+      observacoes TEXT,
+      status TEXT NOT NULL DEFAULT 'aguardando_cotacao',
+      solicitante TEXT,
+      criado_em TEXT NOT NULL,
+      atualizado_em TEXT NOT NULL
+    )
+  `);
+  await db.run(`CREATE INDEX IF NOT EXISTS compras_solicitacoes_status_idx ON compras_solicitacoes (status)`);
 };
 
 const registrarCompras = (app, { db, pool, formatDateToLocalISO }) => {
@@ -453,6 +470,7 @@ const registrarCompras = (app, { db, pool, formatDateToLocalISO }) => {
   });
 
   registrarImportacaoXml(app, { db, pool, agora, erro500 });
+  registrarSolicitacoes(app, { db, agora, erro500 });
 };
 
 // ---------- Etapa 2: importação de XML de NF-e de compra ----------
@@ -698,4 +716,127 @@ const registrarImportacaoXml = (app, { db, pool, agora, erro500 }) => {
   });
 };
 
-module.exports = { registrarCompras, inicializarTabelasCompras };
+// ---------- Etapa 3: solicitações de compra ----------
+// Admin e PCP criam (a tela fica no menu dos dois). Uma solicitação = um item, quantidade e
+// data de necessidade. Nasce "aguardando cotação"; as próximas etapas mudam o status quando
+// a cotação é enviada aos fornecedores e quando as respostas chegam.
+const STATUS_SOLICITACAO = ['aguardando_cotacao', 'em_cotacao', 'cotada', 'comprada', 'cancelada'];
+// Só dá pra editar/cancelar enquanto ninguém comprou; editar só antes de mandar cotação.
+const PODE_EDITAR = ['aguardando_cotacao'];
+const PODE_CANCELAR = ['aguardando_cotacao', 'em_cotacao', 'cotada'];
+
+const dataValida = (v) => /^\d{4}-\d{2}-\d{2}$/.test(String(v || '')) && !Number.isNaN(Date.parse(`${v}T00:00:00`));
+
+const registrarSolicitacoes = (app, { db, agora, erro500 }) => {
+  const validar = async (body) => {
+    const itemId = parseInt(body.itemId, 10);
+    if (!itemId) return { erro: 'Escolha o item.' };
+    const item = await db.get('SELECT id, ativo FROM compras_itens WHERE id = $1', [itemId]);
+    if (!item) return { erro: 'Item não encontrado.' };
+    if (!item.ativo) return { erro: 'Esse item está inativo.' };
+    const quantidade = parseFloat(String(body.quantidade ?? '').replace(',', '.'));
+    if (!Number.isFinite(quantidade) || quantidade <= 0) return { erro: 'Informe uma quantidade maior que zero.' };
+    if (!dataValida(body.dataNecessidade)) return { erro: 'Informe a data em que o item é necessário.' };
+    return { itemId, quantidade, dataNecessidade: body.dataNecessidade, observacoes: textoOuNulo(body.observacoes) };
+  };
+
+  const buscarSolicitacoes = async (filtroId = null) => {
+    const linhas = await db.all(
+      `SELECT s.*, i.descricao, i.codigo, i.unidade, i.ultimo_preco
+       FROM compras_solicitacoes s JOIN compras_itens i ON i.id = s.item_id
+       ${filtroId ? 'WHERE s.id = $1' : ''}
+       ORDER BY s.data_necessidade, s.id`,
+      filtroId ? [filtroId] : []
+    );
+    // Quantos fornecedores ATIVOS COM E-MAIL o item tem — sem nenhum, a etapa de cotação
+    // não tem pra quem mandar, então a tela avisa já na solicitação.
+    const contagens = await db.all(
+      `SELECT v.item_id, COUNT(*) AS qtd
+       FROM compras_item_fornecedor v JOIN compras_fornecedores f ON f.id = v.fornecedor_id
+       WHERE f.ativo = true AND f.email IS NOT NULL
+       GROUP BY v.item_id`
+    );
+    const comEmail = new Map(contagens.map((c) => [c.item_id, Number(c.qtd)]));
+    return linhas.map((s) => ({
+      id: s.id,
+      itemId: s.item_id,
+      itemDescricao: s.descricao,
+      itemCodigo: s.codigo,
+      unidade: s.unidade,
+      ultimoPreco: s.ultimo_preco == null ? null : Number(s.ultimo_preco),
+      quantidade: Number(s.quantidade),
+      dataNecessidade: s.data_necessidade,
+      observacoes: s.observacoes,
+      status: s.status,
+      solicitante: s.solicitante,
+      criadoEm: s.criado_em,
+      atualizadoEm: s.atualizado_em,
+      fornecedoresParaCotacao: comEmail.get(s.item_id) || 0,
+    }));
+  };
+
+  app.get('/compras/solicitacoes', async (req, res) => {
+    try {
+      res.json(await buscarSolicitacoes());
+    } catch (error) {
+      erro500(res, 'Erro ao listar solicitações', error);
+    }
+  });
+
+  app.post('/compras/solicitacoes', async (req, res) => {
+    try {
+      const v = await validar(req.body || {});
+      if (v.erro) return res.status(400).json({ message: v.erro });
+      const t = agora('criar-solicitacao');
+      const row = await db.get(
+        `INSERT INTO compras_solicitacoes (item_id, quantidade, data_necessidade, observacoes, status, solicitante, criado_em, atualizado_em)
+         VALUES ($1, $2, $3, $4, 'aguardando_cotacao', $5, $6, $6) RETURNING id`,
+        [v.itemId, v.quantidade, v.dataNecessidade, v.observacoes, textoOuNulo(req.body.solicitante), t]
+      );
+      res.status(201).json((await buscarSolicitacoes(row.id))[0]);
+    } catch (error) {
+      erro500(res, 'Erro ao criar solicitação', error);
+    }
+  });
+
+  app.put('/compras/solicitacoes/:id', async (req, res) => {
+    const id = parseInt(req.params.id, 10);
+    try {
+      const atual = await db.get('SELECT status FROM compras_solicitacoes WHERE id = $1', [id]);
+      if (!atual) return res.status(404).json({ message: 'Solicitação não encontrada' });
+      if (!PODE_EDITAR.includes(atual.status)) {
+        return res.status(409).json({ message: 'Só dá pra editar enquanto a solicitação está aguardando cotação.' });
+      }
+      const v = await validar(req.body || {});
+      if (v.erro) return res.status(400).json({ message: v.erro });
+      await db.run(
+        `UPDATE compras_solicitacoes SET item_id = $1, quantidade = $2, data_necessidade = $3, observacoes = $4, atualizado_em = $5
+         WHERE id = $6`,
+        [v.itemId, v.quantidade, v.dataNecessidade, v.observacoes, agora('editar-solicitacao'), id]
+      );
+      res.json((await buscarSolicitacoes(id))[0]);
+    } catch (error) {
+      erro500(res, 'Erro ao editar solicitação', error);
+    }
+  });
+
+  app.put('/compras/solicitacoes/:id/cancelar', async (req, res) => {
+    const id = parseInt(req.params.id, 10);
+    try {
+      const atual = await db.get('SELECT status FROM compras_solicitacoes WHERE id = $1', [id]);
+      if (!atual) return res.status(404).json({ message: 'Solicitação não encontrada' });
+      if (!PODE_CANCELAR.includes(atual.status)) {
+        return res.status(409).json({ message: `Não dá pra cancelar uma solicitação ${atual.status === 'cancelada' ? 'já cancelada' : 'já comprada'}.` });
+      }
+      await db.run(
+        "UPDATE compras_solicitacoes SET status = 'cancelada', atualizado_em = $1 WHERE id = $2",
+        [agora('cancelar-solicitacao'), id]
+      );
+      res.json((await buscarSolicitacoes(id))[0]);
+    } catch (error) {
+      erro500(res, 'Erro ao cancelar solicitação', error);
+    }
+  });
+};
+
+module.exports = { registrarCompras, inicializarTabelasCompras, STATUS_SOLICITACAO };
