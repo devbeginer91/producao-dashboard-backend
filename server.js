@@ -1676,6 +1676,84 @@ app.get('/financeiro/relatorio', async (req, res) => {
   }
 });
 
+// Tabela de valores dos chicotes por cliente. Não existe cadastro de preço separado: o valor
+// unitário mora em cada item de pedido. Aqui junta todos os itens com valor por cliente +
+// código, e o "valor atual" é o do pedido mais recente. O histórico guarda só as mudanças de
+// valor (não um registro por pedido), pra dar pra ver quando o preço subiu/desceu.
+app.get('/financeiro/tabela-valores', async (req, res) => {
+  try {
+    const linhas = await db.all(
+      `SELECT ip.codigoDesenho, ip.valorUnitario, ip.chicote_id, ip.quantidadePedido,
+              p.id AS pedidoId, p.empresa, p.numeroOS, p.dataEntrada,
+              c.codigoDca
+       FROM itens_pedidos ip
+       JOIN pedidos p ON p.id = ip.pedido_id
+       LEFT JOIN chicotes c ON c.id = ip.chicote_id
+       WHERE ip.valorUnitario IS NOT NULL
+       ORDER BY p.dataEntrada ASC, ip.id ASC`
+    );
+
+    const porChave = new Map();
+    for (const l of linhas) {
+      const codigo = (l.codigodesenho || '').trim();
+      const chave = `${l.empresa}::${codigo.toLowerCase()}`;
+      const valor = Number(l.valorunitario);
+      let item = porChave.get(chave);
+      if (!item) {
+        item = {
+          empresa: l.empresa,
+          codigoDesenho: codigo,
+          chicoteId: null,
+          codigoDca: null,
+          valorAtual: valor,
+          valorMinimo: valor,
+          valorMaximo: valor,
+          pedidos: 0,
+          quantidadeTotal: 0,
+          ultimoPedidoId: null,
+          ultimaOS: null,
+          ultimaData: null,
+          historico: [],
+        };
+        porChave.set(chave, item);
+      }
+      const ultimoHistorico = item.historico[item.historico.length - 1];
+      if (!ultimoHistorico || ultimoHistorico.valor !== valor) {
+        item.historico.push({ valor, data: l.dataentrada, numeroOS: l.numeroos, pedidoId: l.pedidoid });
+      }
+      // Linhas vêm em ordem cronológica: a última que passar aqui é a mais recente.
+      item.valorAtual = valor;
+      item.valorMinimo = Math.min(item.valorMinimo, valor);
+      item.valorMaximo = Math.max(item.valorMaximo, valor);
+      item.pedidos += 1;
+      item.quantidadeTotal += Number(l.quantidadepedido) || 0;
+      item.ultimoPedidoId = l.pedidoid;
+      item.ultimaOS = l.numeroos;
+      item.ultimaData = l.dataentrada;
+      if (l.chicote_id) item.chicoteId = l.chicote_id;
+      if (l.codigodca) item.codigoDca = l.codigodca;
+    }
+
+    const clientesMap = new Map();
+    for (const item of porChave.values()) {
+      item.historico.reverse(); // mais recente primeiro
+      if (!clientesMap.has(item.empresa)) clientesMap.set(item.empresa, []);
+      clientesMap.get(item.empresa).push(item);
+    }
+    const clientes = Array.from(clientesMap.entries())
+      .map(([empresa, itens]) => ({
+        empresa,
+        itens: itens.sort((a, b) => a.codigoDesenho.localeCompare(b.codigoDesenho, 'pt-BR', { numeric: true })),
+      }))
+      .sort((a, b) => a.empresa.localeCompare(b.empresa, 'pt-BR'));
+
+    res.json({ clientes, totalItens: porChave.size });
+  } catch (error) {
+    console.error('Erro ao montar tabela de valores:', error.message);
+    res.status(500).json({ message: 'Erro ao montar tabela de valores', error: error.message });
+  }
+});
+
 // Desfaz uma conclusão feita por engano: volta o pedido pra "andamento" (o único status
 // de onde dá pra concluir). Com { desfazerEntregas: true }, também apaga as entregas que a
 // conclusão lançou (ela marca todo item como 100% entregue, num lote com a mesma dataEdicao)
