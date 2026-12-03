@@ -285,6 +285,7 @@ const registrarRespostas = (app, { db, agora, erro500, contaImap, criarClienteIm
       const e = todosEnvios.find((x) => x.message_id && refs.includes(normalizarMessageId(x.message_id)));
       if (e) return e;
     }
+    if (contaImap?.user && email.remetente === emailMinusculo(contaImap.user)) return null;
     const doRemetente = envios.filter((x) => emailMinusculo(x.email_destino) === email.remetente);
     return doRemetente.length === 1 ? doRemetente[0] : null;
   };
@@ -361,9 +362,13 @@ const registrarRespostas = (app, { db, agora, erro500, contaImap, criarClienteIm
     const ehCandidato = (env) => {
       const id = normalizarMessageId(env.messageId);
       if (!id || lidas.has(id)) return false;
+      // A própria cotação que o app mandou (ela cai na caixa quando o fornecedor é o próprio e-mail
+      // de Compras, como num teste) é reconhecida pelo Message-ID guardado no envio, não pelo remetente —
+      // assim uma RESPOSTA enviada da mesma conta continua sendo lida.
+      if (idsEnviados.has(id)) return false;
       const de = emailMinusculo(env.from?.[0]?.address);
-      if (contaImap?.user && de === emailMinusculo(contaImap.user)) return false;
-      return /COT-\d{6}/i.test(env.subject || '') || idsEnviados.has(normalizarMessageId(env.inReplyTo)) || enderecosPendentes.has(de);
+      const daPropriaConta = contaImap?.user && de === emailMinusculo(contaImap.user);
+      return /COT-\d{6}/i.test(env.subject || '') || idsEnviados.has(normalizarMessageId(env.inReplyTo)) || (!daPropriaConta && enderecosPendentes.has(de));
     };
     const emails = await buscarEmailsCandidatos({ criarClienteImap: fabricaImap, desde, ehCandidato });
     emails.sort((a, b) => (a.date?.getTime() || 0) - (b.date?.getTime() || 0));
