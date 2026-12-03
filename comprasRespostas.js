@@ -263,7 +263,21 @@ const registrarRespostas = (app, { db, agora, erro500, contaImap, criarClienteIm
     secure: true,
     auth: { user: contaImap.user, pass: contaImap.pass },
     logger: false,
+    // Sem isso, um host/porta errado deixa o botão "Lendo e-mails..." preso por minutos.
+    connectionTimeout: 20000,
+    greetingTimeout: 15000,
+    socketTimeout: 60000,
   }));
+  // Erro de IMAP em português, pra tela dizer o que conferir.
+  const explicarErroImap = (e) => {
+    const t = `${e?.message || ''} ${e?.responseText || ''} ${e?.code || ''}`;
+    if (e?.authenticationFailed || /AUTHENTICATIONFAILED|Invalid credentials|LOGIN failed|authentication/i.test(t)) {
+      return `A caixa de e-mail recusou o login (${contaImap?.host}). Confira COMPRAS_EMAIL_USER/COMPRAS_EMAIL_PASS no Render e se o IMAP está ativado na Zoho.`;
+    }
+    if (/ENOTFOUND|EAI_AGAIN/i.test(t)) return `Servidor de e-mail não encontrado (${contaImap?.host}). Confira COMPRAS_IMAP_HOST.`;
+    if (/ETIMEDOUT|timeout|ECONNREFUSED|ECONNRESET/i.test(t)) return `Não conectou na caixa de e-mail (${contaImap?.host}:${contaImap?.port}). Confira host/porta do IMAP.`;
+    return null;
+  };
   let ia = clienteIA || null;
   const obterIA = () => {
     if (!ia && process.env.ANTHROPIC_API_KEY) ia = new Anthropic();
@@ -370,7 +384,14 @@ const registrarRespostas = (app, { db, agora, erro500, contaImap, criarClienteIm
       const daPropriaConta = contaImap?.user && de === emailMinusculo(contaImap.user);
       return /COT-\d{6}/i.test(env.subject || '') || idsEnviados.has(normalizarMessageId(env.inReplyTo)) || (!daPropriaConta && enderecosPendentes.has(de));
     };
-    const emails = await buscarEmailsCandidatos({ criarClienteImap: fabricaImap, desde, ehCandidato });
+    let emails;
+    try {
+      emails = await buscarEmailsCandidatos({ criarClienteImap: fabricaImap, desde, ehCandidato });
+    } catch (e) {
+      const explicacao = explicarErroImap(e);
+      if (explicacao) throw Object.assign(new Error(explicacao), { status: 502 });
+      throw e;
+    }
     emails.sort((a, b) => (a.date?.getTime() || 0) - (b.date?.getTime() || 0));
 
     const processadas = [];
@@ -431,6 +452,10 @@ const registrarRespostas = (app, { db, agora, erro500, contaImap, criarClienteIm
     try {
       res.json(await verificar());
     } catch (error) {
+      if (error.status === 502) {
+        console.error('IMAP Compras:', error.message);
+        return res.status(502).json({ message: error.message });
+      }
       erro500(res, 'Erro ao verificar respostas', error);
     } finally {
       verificando = false;
