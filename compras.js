@@ -18,6 +18,7 @@
 const multer = require('multer');
 const nodemailer = require('nodemailer');
 const { lerNotaFiscal, pontuarSemelhanca } = require('./comprasXml');
+const { registrarRespostas, inicializarTabelasRespostas } = require('./comprasRespostas');
 
 const somenteDigitos = (valor) => String(valor || '').replace(/\D/g, '');
 const textoOuNulo = (valor) => {
@@ -222,9 +223,19 @@ const contaEmailCompras = (padrao) => {
   };
 };
 
-const registrarCompras = (app, { db, pool, formatDateToLocalISO, ...contaPadrao }) => {
+// Leitura das respostas (etapa 5): IMAP da mesma conta de Compras. Zoho com domínio próprio = imappro.zoho.com.
+const contaImapCompras = () => ({
+  host: process.env.COMPRAS_IMAP_HOST || 'imappro.zoho.com',
+  port: Number(process.env.COMPRAS_IMAP_PORT) || 993,
+  user: process.env.COMPRAS_EMAIL_USER,
+  pass: process.env.COMPRAS_EMAIL_PASS,
+});
+
+const registrarCompras = (app, { db, pool, formatDateToLocalISO, criarClienteImap, clienteIA, ...contaPadrao }) => {
   const { transporter, emailRemetente } = contaEmailCompras(contaPadrao);
-  inicializarTabelasCompras(db).catch((err) => console.error('Erro ao criar tabelas de compras:', err.message));
+  inicializarTabelasCompras(db)
+    .then(() => inicializarTabelasRespostas(db))
+    .catch((err) => console.error('Erro ao criar tabelas de compras:', err.message));
 
   const agora = (ctx) => formatDateToLocalISO(new Date(), ctx);
   const erro500 = (res, msg, error) => {
@@ -525,6 +536,7 @@ const registrarCompras = (app, { db, pool, formatDateToLocalISO, ...contaPadrao 
   registrarImportacaoXml(app, { db, pool, agora, erro500 });
   registrarSolicitacoes(app, { db, agora, erro500 });
   registrarCotacoes(app, { db, agora, erro500, transporter, emailRemetente });
+  registrarRespostas(app, { db, agora, erro500, contaImap: contaImapCompras(), criarClienteImap, clienteIA });
 };
 
 // ---------- Etapa 2: importação de XML de NF-e de compra ----------

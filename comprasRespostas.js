@@ -1,0 +1,512 @@
+// Módulo de Compras — etapa 5: ler as respostas dos fornecedores e montar o comparativo.
+//
+// Fluxo (disparado pelo botão "Verificar respostas" na tela de Solicitações):
+//  1. Conecta por IMAP na caixa de Compras (a mesma conta que envia as cotações).
+//  2. Pega os e-mails recebidos desde a cotação mais antiga ainda sem resposta e casa cada um
+//     com o envio certo: pelo código no assunto ([COT-000045]), pelo In-Reply-To/References
+//     (Message-ID guardado no envio) ou, por último, pelo remetente quando só existe UMA
+//     cotação pendente pra aquele endereço.
+//  3. Manda o e-mail (texto + anexos PDF/imagem/planilha) pro Claude, junto com a lista de
+//     itens que foram pedidos naquele envio, e recebe JSON estruturado: preço unitário e prazo
+//     por item (pela referência S000123) e as condições gerais (pagamento, frete, validade).
+//  4. Grava em compras_cotacoes (por item) e compras_cotacao_envios (condições gerais) e muda a
+//     solicitação pra "cotada". Cada e-mail lido fica em compras_respostas (Message-ID único),
+//     então verificar de novo não reprocessa nem gasta IA à toa.
+//
+// Valor corrigido à mão na tela (editado_manualmente) nunca é sobrescrito por uma releitura.
+
+const { ImapFlow } = require('imapflow');
+const { simpleParser } = require('mailparser');
+const XLSX = require('xlsx');
+const AnthropicSdk = require('@anthropic-ai/sdk');
+
+const Anthropic = AnthropicSdk.default || AnthropicSdk;
+
+const MODELO_IA = 'claude-opus-5-5';
+const LIMITE_ANEXO_BYTES = 8 * 1024 * 1024;
+const MAX_ANEXOS = 6;
+const TIPOS_IMAGEM = ['image/png', 'image/jpeg', 'image/gif', 'image/webp'];
+const TIPOS_PLANILHA = [
+  'application/vnd.ms-excel',
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  'text/csv',
+];
+
+const referenciaSolicitacao = (id) => `S${String(id).padStart(6, '0')}`;
+const idDaReferencia = (ref) => {
+  const m = String(ref || '').match(/S?0*(\d+)/i);
+  return m ? Number(m[1]) : null;
+};
+const normalizarMessageId = (v) => String(v || '').trim().replace(/^<|>$/g, '').toLowerCase();
+const emailMinusculo = (v) => String(v || '').trim().toLowerCase();
+
+// ---------- Tabelas ----------
+const inicializarTabelasRespostas = async (db) => {
+  const colunasCotacao = [
+    'preco_unitario NUMERIC(14, 4)',
+    'prazo_entrega_dias INTEGER',
+    'disponivel BOOLEAN',
+    'observacao TEXT',
+    'resposta_id INTEGER',
+    'respondido_em TEXT',
+    'editado_manualmente BOOLEAN NOT NULL DEFAULT false',
+  ];
+  for (const c of colunasCotacao) await db.run(`ALTER TABLE compras_cotacoes ADD COLUMN IF NOT EXISTS ${c}`);
+  const colunasEnvio = ['condicao_pagamento TEXT', 'frete TEXT', 'validade_proposta TEXT', 'observacoes_resposta TEXT', 'respondido_em TEXT'];
+  for (const c of colunasEnvio) await db.run(`ALTER TABLE compras_cotacao_envios ADD COLUMN IF NOT EXISTS ${c}`);
+  // Cada e-mail lido da caixa. status: processada | sem_vinculo | nao_cotacao | erro
+  await db.run(`
+    CREATE TABLE IF NOT EXISTS compras_respostas (
+      id SERIAL PRIMARY KEY,
+      message_id TEXT NOT NULL,
+      envio_id INTEGER REFERENCES compras_cotacao_envios(id),
+      remetente TEXT,
+      assunto TEXT,
+      recebido_em TEXT,
+      corpo TEXT,
+      anexos TEXT,
+      extracao TEXT,
+      status TEXT NOT NULL,
+      erro TEXT,
+      processado_em TEXT NOT NULL
+    )
+  `);
+  await db.run('CREATE UNIQUE INDEX IF NOT EXISTS compras_respostas_message_id_idx ON compras_respostas (message_id)');
+};
+
+// ---------- IA ----------
+// Campo que aceita null: anyOf (forma suportada pela saída estruturada da API).
+const anulavel = (type, description) => ({ anyOf: [{ type }, { type: 'null' }], ...(description ? { description } : {}) });
+
+const SCHEMA_EXTRACAO = {
+  type: 'object',
+  properties: {
+    eh_resposta_de_cotacao: {
+      type: 'boolean',
+      description: 'false se o e-mail não traz cotação (resposta automática de ausência, só "recebido", recusa genérica sem preços, etc.)',
+    },
+    itens: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          referencia: { type: 'string', description: 'Referência do item pedido, no formato S000123' },
+          preco_unitario: anulavel('number', 'Preço por unidade pedida, em R$. null se não informado'),
+          prazo_entrega_dias: anulavel('integer', 'Prazo em dias. Pronta entrega/imediato = 0. null se não informado'),
+          disponivel: { type: 'boolean', description: 'false se o fornecedor disse que não tem ou não fornece o item' },
+          observacao: anulavel('string', 'Ressalvas curtas: embalagem mínima, dias úteis, conversão de unidade, item similar oferecido...'),
+        },
+        required: ['referencia', 'preco_unitario', 'prazo_entrega_dias', 'disponivel', 'observacao'],
+        additionalProperties: false,
+      },
+    },
+    condicao_pagamento: anulavel('string'),
+    frete: anulavel('string', 'CIF, FOB ou o texto que o fornecedor usou'),
+    validade_proposta: anulavel('string'),
+    observacoes_gerais: anulavel('string'),
+  },
+  required: ['eh_resposta_de_cotacao', 'itens', 'condicao_pagamento', 'frete', 'validade_proposta', 'observacoes_gerais'],
+  additionalProperties: false,
+};
+
+const INSTRUCOES_IA = `Você lê respostas de fornecedores a pedidos de cotação do setor de Compras da DCA Chicotes Elétricos (fabricante de chicotes elétricos) e extrai os valores para um comparativo.
+
+Você recebe a lista dos itens que foram pedidos naquele e-mail, cada um com a referência (S000123), a descrição, a quantidade e a unidade, e depois a resposta do fornecedor (texto do e-mail e, às vezes, anexos como PDF, imagem ou planilha).
+
+Regras:
+- Devolva uma entrada para cada item pedido, pela referência. Se o fornecedor não manteve as referências, case pela descrição, pelo código dele ou pela ordem dos itens.
+- O preço é o preço unitário em reais na unidade que pedimos. Se ele cotou em outra unidade (milheiro, rolo de 100 m, caixa com 500), converta quando a conta for inequívoca e explique em observacao; se não der para converter com segurança, deixe preco_unitario null e explique em observacao.
+- Prazo em dias corridos como número. "Pronta entrega"/"imediato" = 0. Se ele disse dias úteis, use o número informado e anote "dias úteis" em observacao. Data de entrega vira a diferença em dias a partir da data do e-mail.
+- Nunca invente valor: o que não foi informado fica null. O e-mail costuma trazer o nosso pedido original citado embaixo, com os campos vazios ("Preço unitário (R$):") — isso é o modelo que enviamos, não é resposta.
+- Se ele disse que não trabalha com o item ou não tem, disponivel = false.
+- Condições gerais (pagamento, frete, validade, observações) valem para a proposta inteira; copie de forma curta, como o fornecedor escreveu.`;
+
+const lerPlanilhaComoTexto = (buffer) => {
+  try {
+    const wb = XLSX.read(buffer, { type: 'buffer' });
+    return wb.SheetNames.map((nome) => `# Planilha: ${nome}\n${XLSX.utils.sheet_to_csv(wb.Sheets[nome])}`).join('\n\n').slice(0, 60000);
+  } catch (e) {
+    return null;
+  }
+};
+
+// Anexos que a IA consegue ler. O resto só aparece pelo nome no texto.
+const montarAnexosParaIA = (anexos) => {
+  const blocos = [];
+  const usados = [];
+  for (const a of anexos || []) {
+    if (blocos.length >= MAX_ANEXOS) break;
+    if (!a.content || a.size > LIMITE_ANEXO_BYTES) continue;
+    const tipo = String(a.contentType || '').toLowerCase();
+    const nome = a.filename || 'anexo';
+    if (tipo === 'application/pdf' || /\.pdf$/i.test(nome)) {
+      blocos.push({ type: 'document', source: { type: 'base64', media_type: 'application/pdf', data: a.content.toString('base64') }, title: nome });
+      usados.push(nome);
+    } else if (TIPOS_IMAGEM.includes(tipo) && a.contentDisposition !== 'inline') {
+      blocos.push({ type: 'image', source: { type: 'base64', media_type: tipo, data: a.content.toString('base64') } });
+      usados.push(nome);
+    } else if (TIPOS_PLANILHA.includes(tipo) || /\.(xlsx?|csv)$/i.test(nome)) {
+      const texto = lerPlanilhaComoTexto(a.content);
+      if (texto) {
+        blocos.push({ type: 'text', text: `Anexo ${nome}:\n${texto}` });
+        usados.push(nome);
+      }
+    }
+  }
+  return { blocos, usados };
+};
+
+const extrairComIA = async ({ clienteIA, envio, itensPedidos, email }) => {
+  const listaItens = itensPedidos
+    .map((i) => `- ${referenciaSolicitacao(i.solicitacao_id)}: ${i.descricao}${i.codigo_no_fornecedor ? ` (código do fornecedor: ${i.codigo_no_fornecedor})` : ''} — ${Number(i.quantidade)} ${i.unidade || ''}`.trim())
+    .join('\n');
+  const { blocos } = montarAnexosParaIA(email.anexos);
+  const texto = [
+    `Cotação ${envio.codigo}, enviada em ${envio.enviado_em}.`,
+    'Itens pedidos neste e-mail:',
+    listaItens,
+    '',
+    `Resposta recebida em ${email.recebidoEm || '(data desconhecida)'} de ${email.remetente}.`,
+    `Assunto: ${email.assunto}`,
+    email.nomesAnexos.length ? `Anexos: ${email.nomesAnexos.join(', ')}` : 'Sem anexos.',
+    '',
+    'Texto do e-mail:',
+    (email.corpo || '(vazio)').slice(0, 60000),
+  ].join('\n');
+
+  const resposta = await clienteIA.beta.messages.create({
+    model: MODELO_IA,
+    max_tokens: 16000,
+    betas: ['server-side-fallback-2026-07-01'],
+    fallbacks: 'default',
+    output_config: { effort: 'medium', format: { type: 'json_schema', schema: SCHEMA_EXTRACAO } },
+    system: INSTRUCOES_IA,
+    messages: [{ role: 'user', content: [...blocos, { type: 'text', text: texto }] }],
+  });
+
+  if (resposta.stop_reason === 'refusal') throw new Error('A IA recusou ler este e-mail.');
+  if (resposta.stop_reason === 'max_tokens') throw new Error('Resposta da IA cortada (limite de tamanho).');
+  const bloco = resposta.content.find((b) => b.type === 'text');
+  if (!bloco) throw new Error('A IA não devolveu texto.');
+  return JSON.parse(bloco.text);
+};
+
+// ---------- IMAP ----------
+// Busca na caixa de entrada os e-mails desde `desde` e devolve só os que podem ser resposta
+// de cotação (o filtro barato é pelo envelope; o conteúdo só é baixado dos candidatos).
+const buscarEmailsCandidatos = async ({ criarClienteImap, desde, ehCandidato }) => {
+  const cliente = criarClienteImap();
+  await cliente.connect();
+  const emails = [];
+  try {
+    const trava = await cliente.getMailboxLock('INBOX');
+    try {
+      const candidatos = [];
+      for await (const msg of cliente.fetch({ since: desde }, { uid: true, envelope: true })) {
+        if (ehCandidato(msg.envelope || {})) candidatos.push(msg.uid);
+      }
+      for (const uid of candidatos) {
+        const msg = await cliente.fetchOne(String(uid), { source: true }, { uid: true });
+        if (msg?.source) emails.push(await simpleParser(msg.source));
+      }
+    } finally {
+      trava.release();
+    }
+  } finally {
+    await cliente.logout().catch(() => {});
+  }
+  return emails;
+};
+
+const registrarRespostas = (app, { db, agora, erro500, contaImap, criarClienteImap, clienteIA }) => {
+  const imapConfigurado = Boolean(criarClienteImap || (contaImap?.user && contaImap?.pass));
+  const fabricaImap = criarClienteImap || (() => new ImapFlow({
+    host: contaImap.host,
+    port: contaImap.port,
+    secure: true,
+    auth: { user: contaImap.user, pass: contaImap.pass },
+    logger: false,
+  }));
+  let ia = clienteIA || null;
+  const obterIA = () => {
+    if (!ia && process.env.ANTHROPIC_API_KEY) ia = new Anthropic();
+    return ia;
+  };
+  let verificando = false;
+
+  const enviosPendentes = () =>
+    db.all("SELECT * FROM compras_cotacao_envios WHERE status = 'enviada' AND respondido_em IS NULL ORDER BY enviado_em");
+
+  const casarEnvio = (email, envios, todosEnvios) => {
+    const cod = String(email.assunto || '').match(/COT-(\d{6})/i);
+    if (cod) {
+      const e = todosEnvios.find((x) => x.codigo === `COT-${cod[1]}`);
+      if (e) return e;
+    }
+    const refs = [email.inReplyTo, ...(email.references || [])].map(normalizarMessageId).filter(Boolean);
+    if (refs.length) {
+      const e = todosEnvios.find((x) => x.message_id && refs.includes(normalizarMessageId(x.message_id)));
+      if (e) return e;
+    }
+    const doRemetente = envios.filter((x) => emailMinusculo(x.email_destino) === email.remetente);
+    return doRemetente.length === 1 ? doRemetente[0] : null;
+  };
+
+  const gravarResposta = async (dados) => {
+    const existente = await db.get('SELECT id FROM compras_respostas WHERE message_id = $1', [dados.messageId]);
+    const valores = [dados.envioId, dados.remetente, dados.assunto, dados.recebidoEm, dados.corpo, dados.anexos,
+      dados.extracao, dados.status, dados.erro, agora('resposta-cotacao')];
+    if (existente) {
+      await db.run(
+        `UPDATE compras_respostas SET envio_id = $1, remetente = $2, assunto = $3, recebido_em = $4, corpo = $5, anexos = $6,
+           extracao = $7, status = $8, erro = $9, processado_em = $10 WHERE id = $11`,
+        [...valores, existente.id]
+      );
+      return existente.id;
+    }
+    const nova = await db.get(
+      `INSERT INTO compras_respostas (envio_id, remetente, assunto, recebido_em, corpo, anexos, extracao, status, erro, processado_em, message_id)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING id`,
+      [...valores, dados.messageId]
+    );
+    return nova.id;
+  };
+
+  const aplicarExtracao = async ({ envio, respostaId, recebidoEm, extracao }) => {
+    const cotacoes = await db.all('SELECT * FROM compras_cotacoes WHERE envio_id = $1', [envio.id]);
+    const porSolicitacao = new Map(cotacoes.map((c) => [c.solicitacao_id, c]));
+    let itensGravados = 0;
+    const cotadas = new Set();
+    for (const item of extracao.itens || []) {
+      const cot = porSolicitacao.get(idDaReferencia(item.referencia));
+      if (!cot || cot.editado_manualmente) continue;
+      const preco = Number.isFinite(item.preco_unitario) && item.preco_unitario >= 0 ? item.preco_unitario : null;
+      const prazo = Number.isInteger(item.prazo_entrega_dias) && item.prazo_entrega_dias >= 0 ? item.prazo_entrega_dias : null;
+      await db.run(
+        `UPDATE compras_cotacoes SET preco_unitario = $1, prazo_entrega_dias = $2, disponivel = $3, observacao = $4,
+           resposta_id = $5, respondido_em = $6 WHERE id = $7`,
+        [preco, prazo, item.disponivel !== false, item.observacao || null, respostaId, recebidoEm, cot.id]
+      );
+      itensGravados += 1;
+      if (preco != null) cotadas.add(cot.solicitacao_id);
+    }
+    await db.run(
+      `UPDATE compras_cotacao_envios SET condicao_pagamento = $1, frete = $2, validade_proposta = $3, observacoes_resposta = $4, respondido_em = $5
+       WHERE id = $6`,
+      [extracao.condicao_pagamento || null, extracao.frete || null, extracao.validade_proposta || null, extracao.observacoes_gerais || null, recebidoEm, envio.id]
+    );
+    for (const id of cotadas) {
+      await db.run(
+        "UPDATE compras_solicitacoes SET status = 'cotada', atualizado_em = $1 WHERE id = $2 AND status IN ('aguardando_cotacao', 'em_cotacao')",
+        [agora('resposta-cotacao'), id]
+      );
+    }
+    return { itensGravados, solicitacoesCotadas: cotadas.size };
+  };
+
+  const verificar = async () => {
+    const pendentes = await enviosPendentes();
+    if (pendentes.length === 0) return { lidos: 0, processadas: [], mensagem: 'Nenhuma cotação aguardando resposta.' };
+    const todosEnvios = await db.all("SELECT * FROM compras_cotacao_envios WHERE status = 'enviada'");
+    const jaLidas = await db.all("SELECT message_id FROM compras_respostas WHERE status <> 'erro'");
+    const lidas = new Set(jaLidas.map((r) => r.message_id));
+    const idsEnviados = new Set(todosEnvios.map((e) => normalizarMessageId(e.message_id)).filter(Boolean));
+    const enderecosPendentes = new Set(pendentes.map((e) => emailMinusculo(e.email_destino)));
+    const desde = new Date(`${pendentes[0].enviado_em.slice(0, 10)}T00:00:00`);
+    desde.setDate(desde.getDate() - 1);
+
+    const ehCandidato = (env) => {
+      const id = normalizarMessageId(env.messageId);
+      if (!id || lidas.has(id)) return false;
+      const de = emailMinusculo(env.from?.[0]?.address);
+      if (contaImap?.user && de === emailMinusculo(contaImap.user)) return false;
+      return /COT-\d{6}/i.test(env.subject || '') || idsEnviados.has(normalizarMessageId(env.inReplyTo)) || enderecosPendentes.has(de);
+    };
+    const emails = await buscarEmailsCandidatos({ criarClienteImap: fabricaImap, desde, ehCandidato });
+    emails.sort((a, b) => (a.date?.getTime() || 0) - (b.date?.getTime() || 0));
+
+    const processadas = [];
+    for (const m of emails) {
+      const email = {
+        messageId: normalizarMessageId(m.messageId),
+        remetente: emailMinusculo(m.from?.value?.[0]?.address),
+        assunto: m.subject || '',
+        recebidoEm: m.date ? m.date.toLocaleString('sv-SE', { timeZone: 'America/Sao_Paulo' }).slice(0, 19) : null,
+        corpo: m.text || '',
+        inReplyTo: m.inReplyTo,
+        references: Array.isArray(m.references) ? m.references : m.references ? [m.references] : [],
+        anexos: m.attachments || [],
+        nomesAnexos: (m.attachments || []).filter((a) => a.contentDisposition !== 'inline').map((a) => a.filename || 'anexo'),
+      };
+      if (!email.messageId || lidas.has(email.messageId)) continue;
+      const base = { messageId: email.messageId, remetente: email.remetente, assunto: email.assunto, recebidoEm: email.recebidoEm,
+        corpo: email.corpo.slice(0, 100000), anexos: email.nomesAnexos.join(', ') || null };
+      const envio = casarEnvio(email, pendentes, todosEnvios);
+      if (!envio) {
+        await gravarResposta({ ...base, envioId: null, extracao: null, status: 'sem_vinculo', erro: null });
+        processadas.push({ assunto: email.assunto, remetente: email.remetente, status: 'sem_vinculo' });
+        continue;
+      }
+      try {
+        const itensPedidos = await db.all(
+          `SELECT c.solicitacao_id, s.quantidade, i.descricao, i.unidade, v.codigo_no_fornecedor
+           FROM compras_cotacoes c
+           JOIN compras_solicitacoes s ON s.id = c.solicitacao_id
+           JOIN compras_itens i ON i.id = s.item_id
+           LEFT JOIN compras_item_fornecedor v ON v.item_id = i.id AND v.fornecedor_id = c.fornecedor_id
+           WHERE c.envio_id = $1 ORDER BY c.solicitacao_id`,
+          [envio.id]
+        );
+        const extracao = await extrairComIA({ clienteIA: obterIA(), envio, itensPedidos, email });
+        if (!extracao.eh_resposta_de_cotacao) {
+          await gravarResposta({ ...base, envioId: envio.id, extracao: JSON.stringify(extracao), status: 'nao_cotacao', erro: null });
+          processadas.push({ assunto: email.assunto, remetente: email.remetente, codigo: envio.codigo, status: 'nao_cotacao' });
+          continue;
+        }
+        const respostaId = await gravarResposta({ ...base, envioId: envio.id, extracao: JSON.stringify(extracao), status: 'processada', erro: null });
+        const r = await aplicarExtracao({ envio, respostaId, recebidoEm: email.recebidoEm || agora('resposta-cotacao'), extracao });
+        processadas.push({ assunto: email.assunto, remetente: email.remetente, codigo: envio.codigo, status: 'processada', ...r });
+      } catch (e) {
+        console.error(`Erro ao ler resposta da cotação ${envio.codigo}:`, e.message);
+        await gravarResposta({ ...base, envioId: envio.id, extracao: null, status: 'erro', erro: e.message });
+        processadas.push({ assunto: email.assunto, remetente: email.remetente, codigo: envio.codigo, status: 'erro', erro: e.message });
+      }
+    }
+    return { lidos: emails.length, processadas };
+  };
+
+  app.post('/compras/respostas/verificar', async (req, res) => {
+    if (!imapConfigurado) return res.status(503).json({ message: 'Caixa de e-mail de Compras não configurada (COMPRAS_EMAIL_USER/COMPRAS_EMAIL_PASS).' });
+    if (!obterIA()) return res.status(503).json({ message: 'Chave da IA não configurada (ANTHROPIC_API_KEY no Render).' });
+    if (verificando) return res.status(409).json({ message: 'Já existe uma verificação em andamento. Aguarde alguns segundos.' });
+    verificando = true;
+    try {
+      res.json(await verificar());
+    } catch (error) {
+      erro500(res, 'Erro ao verificar respostas', error);
+    } finally {
+      verificando = false;
+    }
+  });
+
+  app.get('/compras/respostas', async (req, res) => {
+    try {
+      const linhas = await db.all(
+        `SELECT r.id, r.envio_id, r.remetente, r.assunto, r.recebido_em, r.anexos, r.status, r.erro, r.processado_em, e.codigo
+         FROM compras_respostas r LEFT JOIN compras_cotacao_envios e ON e.id = r.envio_id
+         ORDER BY r.id DESC LIMIT 50`
+      );
+      res.json(linhas.map((r) => ({
+        id: r.id, envioId: r.envio_id, codigo: r.codigo, remetente: r.remetente, assunto: r.assunto,
+        recebidoEm: r.recebido_em, anexos: r.anexos, status: r.status, erro: r.erro, processadoEm: r.processado_em,
+      })));
+    } catch (error) {
+      erro500(res, 'Erro ao listar respostas', error);
+    }
+  });
+
+  app.get('/compras/respostas/:id', async (req, res) => {
+    try {
+      const r = await db.get('SELECT * FROM compras_respostas WHERE id = $1', [parseInt(req.params.id, 10)]);
+      if (!r) return res.status(404).json({ message: 'Resposta não encontrada.' });
+      res.json({ id: r.id, remetente: r.remetente, assunto: r.assunto, recebidoEm: r.recebido_em, corpo: r.corpo, anexos: r.anexos, status: r.status, erro: r.erro });
+    } catch (error) {
+      erro500(res, 'Erro ao abrir resposta', error);
+    }
+  });
+
+  // Comparativo de uma solicitação: uma linha por fornecedor que recebeu a cotação.
+  app.get('/compras/solicitacoes/:id/comparativo', async (req, res) => {
+    try {
+      const id = parseInt(req.params.id, 10);
+      const s = await db.get(
+        `SELECT s.*, i.descricao, i.codigo, i.unidade, i.ultimo_preco FROM compras_solicitacoes s
+         JOIN compras_itens i ON i.id = s.item_id WHERE s.id = $1`,
+        [id]
+      );
+      if (!s) return res.status(404).json({ message: 'Solicitação não encontrada.' });
+      const linhas = await db.all(
+        `SELECT c.*, f.razao_social, f.nome_fantasia, f.email AS fornecedor_email,
+                e.codigo, e.status AS envio_status, e.enviado_em, e.condicao_pagamento, e.frete, e.validade_proposta, e.observacoes_resposta
+         FROM compras_cotacoes c
+         JOIN compras_fornecedores f ON f.id = c.fornecedor_id
+         JOIN compras_cotacao_envios e ON e.id = c.envio_id
+         WHERE c.solicitacao_id = $1`,
+        [id]
+      );
+      const qtd = Number(s.quantidade);
+      const mapeadas = linhas.map((c) => {
+        const preco = c.preco_unitario == null ? null : Number(c.preco_unitario);
+        return {
+          cotacaoId: c.id,
+          fornecedorId: c.fornecedor_id,
+          fornecedor: c.nome_fantasia || c.razao_social,
+          email: c.fornecedor_email,
+          codigo: c.codigo,
+          envioStatus: c.envio_status,
+          enviadoEm: c.enviado_em,
+          respondidoEm: c.respondido_em,
+          respostaId: c.resposta_id,
+          precoUnitario: preco,
+          total: preco == null ? null : Math.round(preco * qtd * 100) / 100,
+          prazoEntregaDias: c.prazo_entrega_dias,
+          disponivel: c.disponivel,
+          observacao: c.observacao,
+          editadoManualmente: !!c.editado_manualmente,
+          condicaoPagamento: c.condicao_pagamento,
+          frete: c.frete,
+          validadeProposta: c.validade_proposta,
+          observacoesGerais: c.observacoes_resposta,
+        };
+      });
+      // Ordem: quem tem preço primeiro (do menor pro maior), depois quem não respondeu.
+      mapeadas.sort((a, b) => (a.precoUnitario ?? Infinity) - (b.precoUnitario ?? Infinity) || a.fornecedor.localeCompare(b.fornecedor, 'pt-BR'));
+      const comPreco = mapeadas.filter((m) => m.precoUnitario != null && m.disponivel !== false);
+      const comPrazo = mapeadas.filter((m) => m.prazoEntregaDias != null && m.disponivel !== false);
+      res.json({
+        solicitacao: {
+          id: s.id, referencia: referenciaSolicitacao(s.id), status: s.status, itemDescricao: s.descricao, itemCodigo: s.codigo,
+          unidade: s.unidade, quantidade: qtd, dataNecessidade: s.data_necessidade,
+          ultimoPreco: s.ultimo_preco == null ? null : Number(s.ultimo_preco),
+        },
+        linhas: mapeadas,
+        melhorPreco: comPreco.length ? comPreco.reduce((a, b) => (b.precoUnitario < a.precoUnitario ? b : a)).cotacaoId : null,
+        melhorPrazo: comPrazo.length ? comPrazo.reduce((a, b) => (b.prazoEntregaDias < a.prazoEntregaDias ? b : a)).cotacaoId : null,
+      });
+    } catch (error) {
+      erro500(res, 'Erro ao montar comparativo', error);
+    }
+  });
+
+  // Correção manual (a IA pode errar, ou o fornecedor respondeu por telefone/WhatsApp).
+  app.put('/compras/cotacoes/:id', async (req, res) => {
+    try {
+      const id = parseInt(req.params.id, 10);
+      const cot = await db.get('SELECT * FROM compras_cotacoes WHERE id = $1', [id]);
+      if (!cot) return res.status(404).json({ message: 'Cotação não encontrada.' });
+      const numero = (v) => (v === '' || v == null ? null : Number(String(v).replace(',', '.')));
+      const preco = numero(req.body?.precoUnitario);
+      const prazo = numero(req.body?.prazoEntregaDias);
+      if (preco != null && (!Number.isFinite(preco) || preco < 0)) return res.status(400).json({ message: 'Preço inválido.' });
+      if (prazo != null && (!Number.isInteger(prazo) || prazo < 0)) return res.status(400).json({ message: 'Prazo deve ser um número inteiro de dias.' });
+      const disponivel = req.body?.disponivel !== false;
+      const observacao = String(req.body?.observacao ?? '').trim() || null;
+      await db.run(
+        `UPDATE compras_cotacoes SET preco_unitario = $1, prazo_entrega_dias = $2, disponivel = $3, observacao = $4,
+           editado_manualmente = true, respondido_em = COALESCE(respondido_em, $5) WHERE id = $6`,
+        [preco, prazo, disponivel, observacao, agora('editar-cotacao'), id]
+      );
+      if (preco != null) {
+        await db.run(
+          "UPDATE compras_solicitacoes SET status = 'cotada', atualizado_em = $1 WHERE id = $2 AND status IN ('aguardando_cotacao', 'em_cotacao')",
+          [agora('editar-cotacao'), cot.solicitacao_id]
+        );
+      }
+      res.json({ ok: true });
+    } catch (error) {
+      erro500(res, 'Erro ao salvar cotação', error);
+    }
+  });
+};
+
+module.exports = { registrarRespostas, inicializarTabelasRespostas, SCHEMA_EXTRACAO, idDaReferencia, montarAnexosParaIA };
