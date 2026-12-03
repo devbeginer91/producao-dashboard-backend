@@ -32,6 +32,22 @@ const TIPOS_PLANILHA = [
   'text/csv',
 ];
 
+// Preço final por unidade: o preço cotado + o que ele disse que é "por fora".
+// IPI com % mas sem dizer se é incluso conta como por fora (é assim que "R$ 80 + 9% IPI" é lido).
+const arred4 = (n) => Math.round(n * 10000) / 10000;
+const calcularPrecoFinal = (c) => {
+  if (c.preco_unitario == null) return null;
+  const preco = Number(c.preco_unitario);
+  let final = preco;
+  const ipi = c.ipi_percentual == null ? null : Number(c.ipi_percentual);
+  if (ipi && c.ipi_incluso !== true) final += (preco * ipi) / 100;
+  if (c.icms_st_incluso !== true) {
+    if (c.icms_st_valor_unitario != null) final += Number(c.icms_st_valor_unitario);
+    else if (c.icms_st_percentual != null) final += (preco * Number(c.icms_st_percentual)) / 100;
+  }
+  return arred4(final);
+};
+
 const referenciaSolicitacao = (id) => `S${String(id).padStart(6, '0')}`;
 const idDaReferencia = (ref) => {
   const m = String(ref || '').match(/S?0*(\d+)/i);
@@ -50,6 +66,13 @@ const inicializarTabelasRespostas = async (db) => {
     'resposta_id INTEGER',
     'respondido_em TEXT',
     'editado_manualmente BOOLEAN NOT NULL DEFAULT false',
+    // Impostos como o fornecedor cotou ("R$ 80 + 9% IPI"). incluso: true = já está no preço,
+    // false = por fora (soma no preço final), null = ele não disse.
+    'ipi_percentual NUMERIC(6, 2)',
+    'ipi_incluso BOOLEAN',
+    'icms_st_percentual NUMERIC(6, 2)',
+    'icms_st_valor_unitario NUMERIC(14, 4)',
+    'icms_st_incluso BOOLEAN',
   ];
   for (const c of colunasCotacao) await db.run(`ALTER TABLE compras_cotacoes ADD COLUMN IF NOT EXISTS ${c}`);
   const colunasEnvio = ['condicao_pagamento TEXT', 'frete TEXT', 'validade_proposta TEXT', 'observacoes_resposta TEXT', 'respondido_em TEXT'];
@@ -91,12 +114,18 @@ const SCHEMA_EXTRACAO = {
         type: 'object',
         properties: {
           referencia: { type: 'string', description: 'Referência do item pedido, no formato S000123' },
-          preco_unitario: anulavel('number', 'Preço por unidade pedida, em R$. null se não informado'),
+          preco_unitario: anulavel('number', 'Preço por unidade pedida, em R$, como cotado (sem somar impostos por fora). null se não informado'),
+          ipi_percentual: anulavel('number', 'Alíquota de IPI em % (ex.: 9). null se não mencionou IPI'),
+          ipi_incluso: anulavel('boolean', 'true se o preço já inclui IPI; false se o IPI é por fora (+ IPI, mais IPI, IPI à parte); null se não disse'),
+          icms_st_percentual: anulavel('number', 'ICMS-ST em % sobre o preço, se ele informou assim. null caso contrário'),
+          icms_st_valor_unitario: anulavel('number', 'Valor de ICMS-ST por unidade pedida, em R$, se ele informou em valor. null caso contrário'),
+          icms_st_incluso: anulavel('boolean', 'true se o preço já inclui a ST; false se é por fora; null se não mencionou ST'),
           prazo_entrega_dias: anulavel('integer', 'Prazo em dias. Pronta entrega/imediato = 0. null se não informado'),
           disponivel: { type: 'boolean', description: 'false se o fornecedor disse que não tem ou não fornece o item' },
           observacao: anulavel('string', 'Ressalvas curtas: embalagem mínima, dias úteis, conversão de unidade, item similar oferecido...'),
         },
-        required: ['referencia', 'preco_unitario', 'prazo_entrega_dias', 'disponivel', 'observacao'],
+        required: ['referencia', 'preco_unitario', 'ipi_percentual', 'ipi_incluso', 'icms_st_percentual', 'icms_st_valor_unitario', 'icms_st_incluso',
+          'prazo_entrega_dias', 'disponivel', 'observacao'],
         additionalProperties: false,
       },
     },
@@ -116,6 +145,7 @@ Você recebe a lista dos itens que foram pedidos naquele e-mail, cada um com a r
 Regras:
 - Devolva uma entrada para cada item pedido, pela referência. Se o fornecedor não manteve as referências, case pela descrição, pelo código dele ou pela ordem dos itens.
 - O preço é o preço unitário em reais na unidade que pedimos. Se ele cotou em outra unidade (milheiro, rolo de 100 m, caixa com 500), converta quando a conta for inequívoca e explique em observacao; se não der para converter com segurança, deixe preco_unitario null e explique em observacao.
+- Impostos: preco_unitario é o valor cotado, sem somar nada. "R$ 80 + 9% IPI" = preco_unitario 80, ipi_percentual 9, ipi_incluso false. "R$ 85 com IPI incluso" = preco_unitario 85, ipi_incluso true (ipi_percentual se ele informou). O mesmo para ICMS-ST ("+ ST", "ST inclusa"), em % ou em valor por unidade (converta para a unidade pedida). Se ele não falou do imposto, deixe os campos dele null — não suponha.
 - Prazo em dias corridos como número. "Pronta entrega"/"imediato" = 0. Se ele disse dias úteis, use o número informado e anote "dias úteis" em observacao. Data de entrega vira a diferença em dias a partir da data do e-mail.
 - Nunca invente valor: o que não foi informado fica null. O e-mail costuma trazer o nosso pedido original citado embaixo, com os campos vazios ("Preço unitário (R$):") — isso é o modelo que enviamos, não é resposta.
 - Se ele disse que não trabalha com o item ou não tem, disponivel = false.
@@ -282,10 +312,15 @@ const registrarRespostas = (app, { db, agora, erro500, contaImap, criarClienteIm
       if (!cot || cot.editado_manualmente) continue;
       const preco = Number.isFinite(item.preco_unitario) && item.preco_unitario >= 0 ? item.preco_unitario : null;
       const prazo = Number.isInteger(item.prazo_entrega_dias) && item.prazo_entrega_dias >= 0 ? item.prazo_entrega_dias : null;
+      const naoNeg = (v) => (Number.isFinite(v) && v >= 0 ? v : null);
+      const simNao = (v) => (typeof v === 'boolean' ? v : null);
       await db.run(
         `UPDATE compras_cotacoes SET preco_unitario = $1, prazo_entrega_dias = $2, disponivel = $3, observacao = $4,
-           resposta_id = $5, respondido_em = $6 WHERE id = $7`,
-        [preco, prazo, item.disponivel !== false, item.observacao || null, respostaId, recebidoEm, cot.id]
+           resposta_id = $5, respondido_em = $6, ipi_percentual = $7, ipi_incluso = $8, icms_st_percentual = $9,
+           icms_st_valor_unitario = $10, icms_st_incluso = $11 WHERE id = $12`,
+        [preco, prazo, item.disponivel !== false, item.observacao || null, respostaId, recebidoEm,
+          naoNeg(item.ipi_percentual), simNao(item.ipi_incluso), naoNeg(item.icms_st_percentual),
+          naoNeg(item.icms_st_valor_unitario), simNao(item.icms_st_incluso), cot.id]
       );
       itensGravados += 1;
       if (preco != null) cotadas.add(cot.solicitacao_id);
@@ -437,6 +472,7 @@ const registrarRespostas = (app, { db, agora, erro500, contaImap, criarClienteIm
       const qtd = Number(s.quantidade);
       const mapeadas = linhas.map((c) => {
         const preco = c.preco_unitario == null ? null : Number(c.preco_unitario);
+        const precoFinal = calcularPrecoFinal(c);
         return {
           cotacaoId: c.id,
           fornecedorId: c.fornecedor_id,
@@ -448,7 +484,13 @@ const registrarRespostas = (app, { db, agora, erro500, contaImap, criarClienteIm
           respondidoEm: c.respondido_em,
           respostaId: c.resposta_id,
           precoUnitario: preco,
-          total: preco == null ? null : Math.round(preco * qtd * 100) / 100,
+          precoFinalUnitario: precoFinal,
+          total: precoFinal == null ? null : Math.round(precoFinal * qtd * 100) / 100,
+          ipiPercentual: c.ipi_percentual == null ? null : Number(c.ipi_percentual),
+          ipiIncluso: c.ipi_incluso,
+          icmsStPercentual: c.icms_st_percentual == null ? null : Number(c.icms_st_percentual),
+          icmsStValorUnitario: c.icms_st_valor_unitario == null ? null : Number(c.icms_st_valor_unitario),
+          icmsStIncluso: c.icms_st_incluso,
           prazoEntregaDias: c.prazo_entrega_dias,
           disponivel: c.disponivel,
           observacao: c.observacao,
@@ -460,8 +502,9 @@ const registrarRespostas = (app, { db, agora, erro500, contaImap, criarClienteIm
         };
       });
       // Ordem: quem tem preço primeiro (do menor pro maior), depois quem não respondeu.
-      mapeadas.sort((a, b) => (a.precoUnitario ?? Infinity) - (b.precoUnitario ?? Infinity) || a.fornecedor.localeCompare(b.fornecedor, 'pt-BR'));
-      const comPreco = mapeadas.filter((m) => m.precoUnitario != null && m.disponivel !== false);
+      // Compara pelo preço final (com o imposto por fora somado), não pelo preço "seco".
+      mapeadas.sort((a, b) => (a.precoFinalUnitario ?? Infinity) - (b.precoFinalUnitario ?? Infinity) || a.fornecedor.localeCompare(b.fornecedor, 'pt-BR'));
+      const comPreco = mapeadas.filter((m) => m.precoFinalUnitario != null && m.disponivel !== false);
       const comPrazo = mapeadas.filter((m) => m.prazoEntregaDias != null && m.disponivel !== false);
       res.json({
         solicitacao: {
@@ -470,7 +513,7 @@ const registrarRespostas = (app, { db, agora, erro500, contaImap, criarClienteIm
           ultimoPreco: s.ultimo_preco == null ? null : Number(s.ultimo_preco),
         },
         linhas: mapeadas,
-        melhorPreco: comPreco.length ? comPreco.reduce((a, b) => (b.precoUnitario < a.precoUnitario ? b : a)).cotacaoId : null,
+        melhorPreco: comPreco.length ? comPreco.reduce((a, b) => (b.precoFinalUnitario < a.precoFinalUnitario ? b : a)).cotacaoId : null,
         melhorPrazo: comPrazo.length ? comPrazo.reduce((a, b) => (b.prazoEntregaDias < a.prazoEntregaDias ? b : a)).cotacaoId : null,
       });
     } catch (error) {
@@ -489,12 +532,22 @@ const registrarRespostas = (app, { db, agora, erro500, contaImap, criarClienteIm
       const prazo = numero(req.body?.prazoEntregaDias);
       if (preco != null && (!Number.isFinite(preco) || preco < 0)) return res.status(400).json({ message: 'Preço inválido.' });
       if (prazo != null && (!Number.isInteger(prazo) || prazo < 0)) return res.status(400).json({ message: 'Prazo deve ser um número inteiro de dias.' });
+      const ipi = numero(req.body?.ipiPercentual);
+      const stPerc = numero(req.body?.icmsStPercentual);
+      const stValor = numero(req.body?.icmsStValorUnitario);
+      for (const [v, nome] of [[ipi, 'IPI'], [stPerc, 'ICMS-ST (%)'], [stValor, 'ICMS-ST (R$)']]) {
+        if (v != null && (!Number.isFinite(v) || v < 0)) return res.status(400).json({ message: `${nome} inválido.` });
+      }
+      const simNao = (v) => (typeof v === 'boolean' ? v : null);
       const disponivel = req.body?.disponivel !== false;
       const observacao = String(req.body?.observacao ?? '').trim() || null;
       await db.run(
         `UPDATE compras_cotacoes SET preco_unitario = $1, prazo_entrega_dias = $2, disponivel = $3, observacao = $4,
-           editado_manualmente = true, respondido_em = COALESCE(respondido_em, $5) WHERE id = $6`,
-        [preco, prazo, disponivel, observacao, agora('editar-cotacao'), id]
+           editado_manualmente = true, respondido_em = COALESCE(respondido_em, $5),
+           ipi_percentual = $6, ipi_incluso = $7, icms_st_percentual = $8, icms_st_valor_unitario = $9, icms_st_incluso = $10
+         WHERE id = $11`,
+        [preco, prazo, disponivel, observacao, agora('editar-cotacao'), ipi, ipi == null ? null : simNao(req.body?.ipiIncluso) ?? false,
+          stPerc, stValor, stPerc == null && stValor == null ? null : simNao(req.body?.icmsStIncluso) ?? false, id]
       );
       if (preco != null) {
         await db.run(
@@ -509,4 +562,4 @@ const registrarRespostas = (app, { db, agora, erro500, contaImap, criarClienteIm
   });
 };
 
-module.exports = { registrarRespostas, inicializarTabelasRespostas, SCHEMA_EXTRACAO, idDaReferencia, montarAnexosParaIA };
+module.exports = { registrarRespostas, inicializarTabelasRespostas, SCHEMA_EXTRACAO, idDaReferencia, montarAnexosParaIA, calcularPrecoFinal };
