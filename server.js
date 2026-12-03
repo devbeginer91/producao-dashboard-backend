@@ -4389,6 +4389,26 @@ app.put('/pedidos/:id', async (req, res) => {
   try {
     await client.query('BEGIN');
 
+    // O formulário de edição manda o pedido inteiro, com o status que estava na tela. Se a tela
+    // estava desatualizada, ele mandava "novo" e desfazia o "andamento" gravado ao iniciar uma
+    // etapa (OS 1070). Pedido com produção registrada não volta pra "novo".
+    let statusFinal = status;
+    let inicioFinal = inicioFormatado;
+    if (status === 'novo') {
+      const atual = await client.query(
+        `SELECT p.status, p.inicio,
+                EXISTS (SELECT 1 FROM execucoes_etapa ex JOIN itens_pedidos ip ON ip.id = ex.item_pedido_id
+                        WHERE ip.pedido_id = $1) AS tem_producao
+         FROM pedidos p WHERE p.id = $1`,
+        [id]
+      );
+      const linha = atual.rows[0];
+      if (linha && linha.tem_producao && linha.status !== 'concluido') {
+        statusFinal = 'andamento';
+        inicioFinal = linha.inicio || inicioFormatado;
+      }
+    }
+
     const pedidoSql = `
       UPDATE pedidos SET
         empresa = $1,
@@ -4416,8 +4436,8 @@ app.put('/pedidos/:id', async (req, res) => {
       dataEntrada || null,
       previsaoEntrega || null,
       responsavel || null,
-      status,
-      inicioFormatado,
+      statusFinal,
+      inicioFinal,
       tempoFinal,
       peso || null,
       volume || null,
