@@ -73,6 +73,10 @@ const inicializarTabelasRespostas = async (db) => {
     'icms_st_percentual NUMERIC(6, 2)',
     'icms_st_valor_unitario NUMERIC(14, 4)',
     'icms_st_incluso BOOLEAN',
+    // Preço e unidade exatamente como o fornecedor escreveu (ex.: R$ 0,08 / peça), pra conferir
+    // a conversão que a IA fez pra unidade pedida (ex.: R$ 80,00 / milheiro).
+    'preco_cotado NUMERIC(14, 6)',
+    'unidade_cotada TEXT',
   ];
   for (const c of colunasCotacao) await db.run(`ALTER TABLE compras_cotacoes ADD COLUMN IF NOT EXISTS ${c}`);
   const colunasEnvio = ['condicao_pagamento TEXT', 'frete TEXT', 'validade_proposta TEXT', 'observacoes_resposta TEXT', 'respondido_em TEXT'];
@@ -115,6 +119,8 @@ const SCHEMA_EXTRACAO = {
         properties: {
           referencia: { type: 'string', description: 'Referência do item pedido, no formato S000123' },
           preco_unitario: anulavel('number', 'Preço por unidade pedida, em R$, como cotado (sem somar impostos por fora). null se não informado'),
+          preco_cotado: anulavel('number', 'O preço exatamente como o fornecedor escreveu, na unidade dele, antes de qualquer conversão. null se não informado'),
+          unidade_cotada: anulavel('string', 'A unidade em que ele cotou, curta: peça, milheiro, cento, metro, rolo 100 m, caixa 500... null se ele não disse'),
           ipi_percentual: anulavel('number', 'Alíquota de IPI em % (ex.: 9). null se não mencionou IPI'),
           ipi_incluso: anulavel('boolean', 'true se o preço já inclui IPI; false se o IPI é por fora (+ IPI, mais IPI, IPI à parte); null se não disse'),
           icms_st_percentual: anulavel('number', 'ICMS-ST em % sobre o preço, se ele informou assim. null caso contrário'),
@@ -124,7 +130,7 @@ const SCHEMA_EXTRACAO = {
           disponivel: { type: 'boolean', description: 'false se o fornecedor disse que não tem ou não fornece o item' },
           observacao: anulavel('string', 'Ressalvas curtas: embalagem mínima, dias úteis, conversão de unidade, item similar oferecido...'),
         },
-        required: ['referencia', 'preco_unitario', 'ipi_percentual', 'ipi_incluso', 'icms_st_percentual', 'icms_st_valor_unitario', 'icms_st_incluso',
+        required: ['referencia', 'preco_unitario', 'preco_cotado', 'unidade_cotada', 'ipi_percentual', 'ipi_incluso', 'icms_st_percentual', 'icms_st_valor_unitario', 'icms_st_incluso',
           'prazo_entrega_dias', 'disponivel', 'observacao'],
         additionalProperties: false,
       },
@@ -145,6 +151,7 @@ Você recebe a lista dos itens que foram pedidos naquele e-mail, cada um com a r
 Regras:
 - Devolva uma entrada para cada item pedido, pela referência. Se o fornecedor não manteve as referências, case pela descrição, pelo código dele ou pela ordem dos itens.
 - O preço é o preço unitário em reais na unidade que pedimos. Se ele cotou em outra unidade (milheiro, rolo de 100 m, caixa com 500), converta quando a conta for inequívoca e explique em observacao; se não der para converter com segurança, deixe preco_unitario null e explique em observacao.
+- Sempre preencha preco_cotado e unidade_cotada com o que ele escreveu, mesmo quando não houver conversão (aí preco_cotado = preco_unitario e unidade_cotada = a unidade pedida). Exemplo: pedimos em milheiro e ele respondeu "R$ 0,08 a peça" → preco_cotado 0.08, unidade_cotada "peça", preco_unitario 80.
 - Impostos: preco_unitario é o valor cotado, sem somar nada. "R$ 80 + 9% IPI" = preco_unitario 80, ipi_percentual 9, ipi_incluso false. "R$ 85 com IPI incluso" = preco_unitario 85, ipi_incluso true (ipi_percentual se ele informou). O mesmo para ICMS-ST ("+ ST", "ST inclusa"), em % ou em valor por unidade (converta para a unidade pedida). Se ele não falou do imposto, deixe os campos dele null — não suponha.
 - Prazo em dias corridos como número. "Pronta entrega"/"imediato" = 0. Se ele disse dias úteis, use o número informado e anote "dias úteis" em observacao. Data de entrega vira a diferença em dias a partir da data do e-mail.
 - Nunca invente valor: o que não foi informado fica null. O e-mail costuma trazer o nosso pedido original citado embaixo, com os campos vazios ("Preço unitário (R$):") — isso é o modelo que enviamos, não é resposta.
@@ -317,10 +324,11 @@ const registrarRespostas = (app, { db, agora, erro500, contaImap, criarClienteIm
       await db.run(
         `UPDATE compras_cotacoes SET preco_unitario = $1, prazo_entrega_dias = $2, disponivel = $3, observacao = $4,
            resposta_id = $5, respondido_em = $6, ipi_percentual = $7, ipi_incluso = $8, icms_st_percentual = $9,
-           icms_st_valor_unitario = $10, icms_st_incluso = $11 WHERE id = $12`,
+           icms_st_valor_unitario = $10, icms_st_incluso = $11, preco_cotado = $12, unidade_cotada = $13 WHERE id = $14`,
         [preco, prazo, item.disponivel !== false, item.observacao || null, respostaId, recebidoEm,
           naoNeg(item.ipi_percentual), simNao(item.ipi_incluso), naoNeg(item.icms_st_percentual),
-          naoNeg(item.icms_st_valor_unitario), simNao(item.icms_st_incluso), cot.id]
+          naoNeg(item.icms_st_valor_unitario), simNao(item.icms_st_incluso), naoNeg(item.preco_cotado),
+          typeof item.unidade_cotada === 'string' && item.unidade_cotada.trim() ? item.unidade_cotada.trim().slice(0, 60) : null, cot.id]
       );
       itensGravados += 1;
       if (preco != null) cotadas.add(cot.solicitacao_id);
@@ -491,6 +499,8 @@ const registrarRespostas = (app, { db, agora, erro500, contaImap, criarClienteIm
           icmsStPercentual: c.icms_st_percentual == null ? null : Number(c.icms_st_percentual),
           icmsStValorUnitario: c.icms_st_valor_unitario == null ? null : Number(c.icms_st_valor_unitario),
           icmsStIncluso: c.icms_st_incluso,
+          precoCotado: c.preco_cotado == null ? null : Number(c.preco_cotado),
+          unidadeCotada: c.unidade_cotada,
           prazoEntregaDias: c.prazo_entrega_dias,
           disponivel: c.disponivel,
           observacao: c.observacao,
@@ -544,7 +554,8 @@ const registrarRespostas = (app, { db, agora, erro500, contaImap, criarClienteIm
       await db.run(
         `UPDATE compras_cotacoes SET preco_unitario = $1, prazo_entrega_dias = $2, disponivel = $3, observacao = $4,
            editado_manualmente = true, respondido_em = COALESCE(respondido_em, $5),
-           ipi_percentual = $6, ipi_incluso = $7, icms_st_percentual = $8, icms_st_valor_unitario = $9, icms_st_incluso = $10
+           ipi_percentual = $6, ipi_incluso = $7, icms_st_percentual = $8, icms_st_valor_unitario = $9, icms_st_incluso = $10,
+           preco_cotado = NULL, unidade_cotada = NULL
          WHERE id = $11`,
         [preco, prazo, disponivel, observacao, agora('editar-cotacao'), ipi, ipi == null ? null : simNao(req.body?.ipiIncluso) ?? false,
           stPerc, stValor, stPerc == null && stValor == null ? null : simNao(req.body?.icmsStIncluso) ?? false, id]
