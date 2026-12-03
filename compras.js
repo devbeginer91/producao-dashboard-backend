@@ -16,6 +16,7 @@
 // SQL vira "razaosocial" no resultado. Com snake_case o mapeamento pra camelCase fica explícito.
 
 const multer = require('multer');
+const nodemailer = require('nodemailer');
 const { lerNotaFiscal, pontuarSemelhanca } = require('./comprasXml');
 
 const somenteDigitos = (valor) => String(valor || '').replace(/\D/g, '');
@@ -202,7 +203,27 @@ const inicializarTabelasCompras = async (db) => {
   `);
 };
 
-const registrarCompras = (app, { db, pool, formatDateToLocalISO, transporter, emailRemetente }) => {
+// Conta de e-mail própria de Compras (ex.: Zoho, domínio da empresa). Se COMPRAS_EMAIL_USER e
+// COMPRAS_EMAIL_PASS existirem no ambiente, as cotações saem por ela; senão usa a conta geral do app.
+// Contas Zoho com domínio próprio usam smtppro.zoho.com; contas @zoho.com usam smtp.zoho.com.
+const contaEmailCompras = (padrao) => {
+  const user = process.env.COMPRAS_EMAIL_USER;
+  const pass = process.env.COMPRAS_EMAIL_PASS;
+  if (!user || !pass) return padrao;
+  const porta = Number(process.env.COMPRAS_SMTP_PORT) || 465;
+  return {
+    transporter: nodemailer.createTransport({
+      host: process.env.COMPRAS_SMTP_HOST || 'smtppro.zoho.com',
+      port: porta,
+      secure: porta === 465,
+      auth: { user, pass },
+    }),
+    emailRemetente: user,
+  };
+};
+
+const registrarCompras = (app, { db, pool, formatDateToLocalISO, ...contaPadrao }) => {
+  const { transporter, emailRemetente } = contaEmailCompras(contaPadrao);
   inicializarTabelasCompras(db).catch((err) => console.error('Erro ao criar tabelas de compras:', err.message));
 
   const agora = (ctx) => formatDateToLocalISO(new Date(), ctx);
@@ -1022,7 +1043,7 @@ const registrarCotacoes = (app, { db, agora, erro500, transporter, emailRemetent
   app.post('/compras/cotacoes/enviar', async (req, res) => {
     try {
       if (!transporter || !emailRemetente) {
-        return res.status(503).json({ message: 'E-mail do app não configurado (EMAIL_USER/EMAIL_PASS).' });
+        return res.status(503).json({ message: 'E-mail de compras não configurado (COMPRAS_EMAIL_USER/COMPRAS_EMAIL_PASS ou EMAIL_USER/EMAIL_PASS).' });
       }
       const plano = await montarPlano(req.body?.solicitacaoIds);
       if (plano.erro) return res.status(plano.status || 400).json({ message: plano.erro });
