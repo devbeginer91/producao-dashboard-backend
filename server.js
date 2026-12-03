@@ -1826,6 +1826,16 @@ app.put('/pedidos/:id/reabrir', async (req, res) => {
   }
 });
 
+// Priorizar uma OS (marcar prioridade ou dar posição na fila) já a coloca em "andamento",
+// mesmo sem etapa iniciada — assim ela pode ser entregue/concluída direto.
+const moverPrioritarioParaAndamento = async (id) => {
+  const result = await db.run(
+    "UPDATE pedidos SET status = 'andamento', inicio = $2 WHERE id = $1 AND status = 'novo'",
+    [id, formatDateToLocalISO(new Date(), 'priorizar')]
+  );
+  return result.changes > 0;
+};
+
 app.put('/pedidos/:id/prioridade', async (req, res) => {
   const id = parseInt(req.params.id);
   const { prioritario } = req.body;
@@ -1834,7 +1844,9 @@ app.put('/pedidos/:id/prioridade', async (req, res) => {
     if (result.changes === 0) {
       return res.status(404).json({ message: 'Pedido não encontrado' });
     }
+    let foiParaAndamento = false;
     if (prioritario) {
+      foiParaAndamento = await moverPrioritarioParaAndamento(id);
       const pedido = await db.get('SELECT empresa, numeroOS FROM pedidos WHERE id = $1', [id]);
       await criarNotificacao({
         tipo: 'pcp_prioridade',
@@ -1843,7 +1855,7 @@ app.put('/pedidos/:id/prioridade', async (req, res) => {
         rota: '/priorizar-producao',
       });
     }
-    res.json({ id, prioritario: !!prioritario });
+    res.json({ id, prioritario: !!prioritario, foiParaAndamento });
   } catch (error) {
     console.error('Erro ao atualizar prioridade do pedido:', error.message);
     res.status(500).json({ message: 'Erro ao atualizar prioridade do pedido', error: error.message });
@@ -1858,7 +1870,9 @@ app.put('/pedidos/:id/ordem-prioridade', async (req, res) => {
     if (result.changes === 0) {
       return res.status(404).json({ message: 'Pedido não encontrado' });
     }
+    let foiParaAndamento = false;
     if (ordemPrioridade != null) {
+      foiParaAndamento = await moverPrioritarioParaAndamento(id);
       const pedido = await db.get('SELECT empresa, numeroOS FROM pedidos WHERE id = $1', [id]);
       await criarNotificacao({
         tipo: 'pcp_prioridade',
@@ -1867,7 +1881,7 @@ app.put('/pedidos/:id/ordem-prioridade', async (req, res) => {
         rota: '/priorizar-producao',
       });
     }
-    res.json({ id, ordemPrioridade: ordemPrioridade ?? null });
+    res.json({ id, ordemPrioridade: ordemPrioridade ?? null, foiParaAndamento });
   } catch (error) {
     console.error('Erro ao atualizar ordem de prioridade:', error.message);
     res.status(500).json({ message: 'Erro ao atualizar ordem de prioridade', error: error.message });
