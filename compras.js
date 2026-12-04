@@ -367,6 +367,29 @@ const registrarCompras = (app, { db, pool, formatDateToLocalISO, criarClienteIma
     }
   });
 
+  // Excluir de vez só fornecedor sem histórico. Com cotação ou nota fiscal ligada, apagar quebraria
+  // esses registros — aí a saída é marcar como inativo. Os vínculos com itens saem junto (CASCADE).
+  app.delete('/compras/fornecedores/:id', async (req, res) => {
+    const id = parseInt(req.params.id);
+    try {
+      const f = await db.get('SELECT id, razao_social, nome_fantasia FROM compras_fornecedores WHERE id = $1', [id]);
+      if (!f) return res.status(404).json({ message: 'Fornecedor não encontrado' });
+      const contar = async (sql) => Number((await db.get(sql, [id])).n);
+      const cotacoes = await contar('SELECT COUNT(*) AS n FROM compras_cotacao_envios WHERE fornecedor_id = $1');
+      const notas = await contar('SELECT COUNT(*) AS n FROM compras_notas WHERE fornecedor_id = $1');
+      const precos = await contar('SELECT COUNT(*) AS n FROM compras_historico_precos WHERE fornecedor_id = $1');
+      if (cotacoes || notas || precos) {
+        const motivos = [cotacoes && `${cotacoes} cotação(ões) enviada(s)`, notas && `${notas} nota(s) fiscal(is) importada(s)`,
+          !notas && precos && `${precos} preço(s) no histórico`].filter(Boolean).join(' e ');
+        return res.status(409).json({ message: `Não dá pra excluir ${f.nome_fantasia || f.razao_social}: tem ${motivos}. Edite e desmarque "Ativo" para ele sumir da lista e não receber mais cotações.` });
+      }
+      await db.run('DELETE FROM compras_fornecedores WHERE id = $1', [id]);
+      res.json({ ok: true });
+    } catch (error) {
+      erro500(res, 'Erro ao excluir fornecedor', error);
+    }
+  });
+
   // ---------- Itens ----------
 
   const validarItem = (body) => {
@@ -493,6 +516,24 @@ const registrarCompras = (app, { db, pool, formatDateToLocalISO, criarClienteIma
       res.json(mapearItem(row));
     } catch (error) {
       erro500(res, 'Erro ao editar item', error);
+    }
+  });
+
+  // Item com solicitação de compra não sai (a solicitação aponta pra ele) — aí é inativar.
+  // Sem solicitação, sai junto com os vínculos de fornecedor e o histórico de preço (CASCADE).
+  app.delete('/compras/itens/:id', async (req, res) => {
+    const id = parseInt(req.params.id);
+    try {
+      const item = await db.get('SELECT id, descricao FROM compras_itens WHERE id = $1', [id]);
+      if (!item) return res.status(404).json({ message: 'Item não encontrado' });
+      const solicitacoes = Number((await db.get('SELECT COUNT(*) AS n FROM compras_solicitacoes WHERE item_id = $1', [id])).n);
+      if (solicitacoes) {
+        return res.status(409).json({ message: `Não dá pra excluir ${item.descricao}: tem ${solicitacoes} solicitação(ões) de compra. Desmarque "Ativo" para ele sair da lista.` });
+      }
+      await db.run('DELETE FROM compras_itens WHERE id = $1', [id]);
+      res.json({ ok: true });
+    } catch (error) {
+      erro500(res, 'Erro ao excluir item', error);
     }
   });
 
