@@ -784,6 +784,11 @@ const registrarImportacaoXml = (app, { db, pool, agora, erro500 }) => {
             itemId = parseInt(d.itemId, 10);
             const existe = await client.query('SELECT id FROM compras_itens WHERE id = $1', [itemId]);
             if (!existe.rows[0]) throw new Error(`Item escolhido pro produto "${p.descricao}" não existe mais.`);
+            // A pessoa escolheu, na revisão, trocar a descrição do item pela da nota (ou uma editada).
+            const novaDescricao = typeof d.novaDescricao === 'string' ? d.novaDescricao.trim().slice(0, 500) : '';
+            if (novaDescricao) {
+              await client.query('UPDATE compras_itens SET descricao = $1, atualizado_em = $2 WHERE id = $3', [novaDescricao, t, itemId]);
+            }
             vinculados += 1;
           } else {
             const novoItem = await client.query(
