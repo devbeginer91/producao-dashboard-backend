@@ -113,4 +113,21 @@ const pontuarSemelhanca = (produto, item) => {
   return mesmoNcm + palavras;
 };
 
-module.exports = { lerNotaFiscal, pontuarSemelhanca };
+// Categoria pela descrição da nota. Vale a palavra que aparece PRIMEIRO: "TERMINAL P/ CABO 2,5"
+// é terminal; "CONECTOR 2 VIAS C/ TERMINAL" é conector. "TERMO" (termo-retrátil) não é terminal.
+const PADROES_CATEGORIA = [
+  ['Terminal', /\bterm(inal|inais|\.|\b)/],
+  ['Conector', /\bcon(ec|et)|\bconnector/],
+  ['Cabo', /\bcab(os?|inhos?)\b|\bcab\.|\bfios?\b/],
+];
+const sugerirCategoria = (descricao) => {
+  const t = String(descricao || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+  let melhor = null;
+  for (const [categoria, re] of PADROES_CATEGORIA) {
+    const m = t.match(re);
+    if (m && (!melhor || m.index < melhor.index)) melhor = { categoria, index: m.index };
+  }
+  return melhor ? melhor.categoria : 'Outros';
+};
+
+module.exports = { lerNotaFiscal, pontuarSemelhanca, sugerirCategoria };

@@ -17,7 +17,7 @@
 
 const multer = require('multer');
 const nodemailer = require('nodemailer');
-const { lerNotaFiscal, pontuarSemelhanca } = require('./comprasXml');
+const { lerNotaFiscal, pontuarSemelhanca, sugerirCategoria } = require('./comprasXml');
 const { registrarRespostas, inicializarTabelasRespostas } = require('./comprasRespostas');
 
 const somenteDigitos = (valor) => String(valor || '').replace(/\D/g, '');
@@ -52,6 +52,7 @@ const mapearItem = (i) => ({
   unidade: i.unidade,
   ncm: i.ncm,
   categoria: i.categoria,
+  ean: i.ean || null,
   ultimoPreco: i.ultimo_preco == null ? null : Number(i.ultimo_preco),
   dataUltimaCompra: i.data_ultima_compra,
   ativo: i.ativo,
@@ -101,6 +102,14 @@ const inicializarTabelasCompras = async (db) => {
   `);
   await db.run(`CREATE UNIQUE INDEX IF NOT EXISTS compras_itens_codigo_uk ON compras_itens (LOWER(codigo)) WHERE codigo IS NOT NULL`);
   await db.run(`CREATE INDEX IF NOT EXISTS compras_itens_ncm_idx ON compras_itens (ncm)`);
+  // Código de barras (GTIN/EAN) da nota: é do FABRICANTE, igual em qualquer fornecedor — serve
+  // pra reconhecer o mesmo item vindo de outro fornecedor com outra descrição e outro código.
+  await db.run(`ALTER TABLE compras_itens ADD COLUMN IF NOT EXISTS ean TEXT`);
+  // Itens sem categoria (importados antes da categoria automática) ganham a sugerida pela descrição.
+  const semCategoria = await db.all('SELECT id, descricao FROM compras_itens WHERE categoria IS NULL');
+  for (const i of semCategoria) {
+    await db.run('UPDATE compras_itens SET categoria = $1 WHERE id = $2 AND categoria IS NULL', [sugerirCategoria(i.descricao), i.id]);
+  }
 
   // Quais fornecedores fornecem cada item — é a lista que a etapa de cotação vai usar pra
   // saber pra quem mandar e-mail. codigo_no_fornecedor = código do produto na nota daquele
@@ -606,8 +615,9 @@ const registrarImportacaoXml = (app, { db, pool, agora, erro500 }) => {
   const montarAnalise = async (lidos) => {
     const fornecedores = await db.all('SELECT id, cnpj, razao_social, nome_fantasia FROM compras_fornecedores WHERE cnpj IS NOT NULL');
     const fornecedorPorCnpj = new Map(fornecedores.map((f) => [f.cnpj, f]));
-    const itens = await db.all('SELECT id, codigo, descricao, ncm, unidade FROM compras_itens WHERE ativo = true');
+    const itens = await db.all('SELECT id, codigo, descricao, ncm, unidade, ean FROM compras_itens WHERE ativo = true');
     const itemPorId = new Map(itens.map((i) => [i.id, i]));
+    const itemPorEan = new Map(itens.filter((i) => i.ean).map((i) => [i.ean, i]));
     const vinculos = await db.all('SELECT item_id, fornecedor_id, codigo_no_fornecedor FROM compras_item_fornecedor WHERE codigo_no_fornecedor IS NOT NULL');
     const itemPorCodigo = new Map(vinculos.map((v) => [`${v.fornecedor_id}::${v.codigo_no_fornecedor.toLowerCase()}`, v.item_id]));
     const chaves = lidos.filter((l) => l.nota).map((l) => l.nota.chave);
@@ -642,8 +652,12 @@ const registrarImportacaoXml = (app, { db, pool, agora, erro500 }) => {
           existenteNome: existente ? existente.nome_fantasia || existente.razao_social : null,
         },
         itens: nota.itens.map((p) => {
+          // 1º pelo código do produto NESTE fornecedor; 2º pelo código de barras (mesmo item de
+          // outro fornecedor). Parecidos por descrição/NCM ficam como sugestão pra pessoa decidir.
           const itemId = existente && p.codigo ? itemPorCodigo.get(`${existente.id}::${p.codigo.toLowerCase()}`) : null;
-          const reconhecido = itemId ? itemPorId.get(itemId) : null;
+          const porCodigo = itemId ? itemPorId.get(itemId) : null;
+          const porEan = !porCodigo && p.ean ? itemPorEan.get(p.ean) : null;
+          const reconhecido = porCodigo || porEan || null;
           const sugestoes = reconhecido
             ? []
             : itens
@@ -651,10 +665,10 @@ const registrarImportacaoXml = (app, { db, pool, agora, erro500 }) => {
                 .filter((x) => x.pontos >= 0.3)
                 .sort((a, b) => b.pontos - a.pontos)
                 .slice(0, 5)
-                .map(({ i }) => ({ id: i.id, descricao: i.descricao, codigo: i.codigo, ncm: i.ncm }));
+                .map(({ i, pontos }) => ({ id: i.id, descricao: i.descricao, codigo: i.codigo, ncm: i.ncm, pontos: Math.round(pontos * 100) / 100 }));
           return {
             ...p,
-            itemReconhecido: reconhecido ? { id: reconhecido.id, descricao: reconhecido.descricao, codigo: reconhecido.codigo } : null,
+            itemReconhecido: reconhecido ? { id: reconhecido.id, descricao: reconhecido.descricao, codigo: reconhecido.codigo, por: porEan ? 'ean' : 'codigo' } : null,
             sugestoes,
           };
         }),
@@ -763,13 +777,17 @@ const registrarImportacaoXml = (app, { db, pool, agora, erro500 }) => {
             vinculados += 1;
           } else {
             const novoItem = await client.query(
-              `INSERT INTO compras_itens (descricao, unidade, ncm, criado_em, atualizado_em)
-               VALUES ($1, $2, $3, $4, $4) RETURNING id`,
-              [p.descricao || '(sem descrição na nota)', p.unidade, p.ncm, t]
+              `INSERT INTO compras_itens (descricao, unidade, ncm, categoria, ean, criado_em, atualizado_em)
+               VALUES ($1, $2, $3, $4, $5, $6, $6) RETURNING id`,
+              [p.descricao || '(sem descrição na nota)', p.unidade, p.ncm, sugerirCategoria(p.descricao), p.ean, t]
             );
             itemId = novoItem.rows[0].id;
             criados += 1;
           }
+
+          // Item já existente que ainda não tinha código de barras: guarda o desta nota, pra
+          // reconhecer o mesmo produto quando vier de outro fornecedor.
+          if (p.ean) await client.query('UPDATE compras_itens SET ean = COALESCE(ean, $1) WHERE id = $2', [p.ean, itemId]);
 
           // Vínculo item ↔ fornecedor com o código do produto na nota. Se esse código estava
           // ligado a OUTRO item desse fornecedor, a pessoa escolheu trocar: move o código.
