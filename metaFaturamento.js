@@ -41,6 +41,32 @@ const registrarMetaFaturamento = (app, { db, formatDateToLocalISO }) => {
     }
   });
 
+  // GET /financeiro/metas/progresso?meses=2026-08,... -> [{ mes, pct }] (pct null = sem meta)
+  // Só o PERCENTUAL da meta atingido, sem valores em R$ — é o que o PCP vê na tela dele.
+  app.get('/financeiro/metas/progresso', async (req, res) => {
+    try {
+      const meses = String(req.query.meses || '').split(',').map((m) => m.trim()).filter((m) => MES.test(m)).sort();
+      if (meses.length === 0) return res.json([]);
+      const metas = await db.all('SELECT mes, valor FROM metas_faturamento ORDER BY mes');
+      const linhas = await db.all(
+        'SELECT dataFaturamento, valorFaturado FROM historico_faturamentos WHERE dataFaturamento >= $1',
+        [`${meses[0]}-01`]
+      );
+      const porMes = {};
+      for (const l of linhas) {
+        const mes = String(l.datafaturamento ?? l.dataFaturamento).slice(0, 7);
+        porMes[mes] = (porMes[mes] || 0) + Number(l.valorfaturado ?? l.valorFaturado ?? 0);
+      }
+      res.json(meses.map((mes) => {
+        const m = metaDoMes(metas, mes);
+        return { mes, pct: m && Number(m.valor) > 0 ? Math.round(((porMes[mes] || 0) / Number(m.valor)) * 1000) / 10 : null };
+      }));
+    } catch (error) {
+      console.error('Erro ao calcular progresso da meta:', error.message);
+      res.status(500).json({ message: 'Erro ao calcular progresso da meta', error: error.message });
+    }
+  });
+
   // PUT /financeiro/meta { mes: '2026-12', valor: 300000, usuario } -> vale desse mês em diante
   app.put('/financeiro/meta', async (req, res) => {
     const mes = String(req.body?.mes || '');
