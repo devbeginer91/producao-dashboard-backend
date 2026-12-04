@@ -59,6 +59,8 @@ const idDaReferencia = (ref) => {
 };
 const normalizarMessageId = (v) => String(v || '').trim().replace(/^<|>$/g, '').toLowerCase();
 const emailMinusculo = (v) => String(v || '').trim().toLowerCase();
+// O fornecedor pode ter vários e-mails ("a@x.com, b@x.com"): a resposta pode vir de qualquer um.
+const listaEmails = (v) => String(v || '').split(/[\s,;]+/).map(emailMinusculo).filter(Boolean);
 
 // ---------- Tabelas ----------
 const inicializarTabelasRespostas = async (db) => {
@@ -431,7 +433,7 @@ const registrarRespostas = (app, { db, agora, erro500, contaImap, criarClienteIm
     // Sem código nem In-Reply-To: só vale e-mail do fornecedor que chegou DEPOIS da cotação
     // (senão notas fiscais e outros e-mails antigos do mesmo endereço viram "resposta").
     const recebido = email.data ? email.data.getTime() : null;
-    const doRemetente = envios.filter((x) => emailMinusculo(x.email_destino) === email.remetente
+    const doRemetente = envios.filter((x) => listaEmails(x.email_destino).includes(email.remetente)
       && (recebido == null || recebido >= dataLocal(x.enviado_em).getTime()));
     return doRemetente.length === 1 ? doRemetente[0] : null;
   };
@@ -506,8 +508,9 @@ const registrarRespostas = (app, { db, agora, erro500, contaImap, criarClienteIm
     // Endereço do fornecedor -> quando a cotação mais antiga dele foi enviada.
     const enviadoPorEndereco = new Map();
     for (const e of pendentes) {
-      const end = emailMinusculo(e.email_destino);
-      if (!enviadoPorEndereco.has(end)) enviadoPorEndereco.set(end, dataLocal(e.enviado_em).getTime());
+      for (const end of listaEmails(e.email_destino)) {
+        if (!enviadoPorEndereco.has(end)) enviadoPorEndereco.set(end, dataLocal(e.enviado_em).getTime());
+      }
     }
     const desde = new Date(`${pendentes[0].enviado_em.slice(0, 10)}T00:00:00`);
     desde.setDate(desde.getDate() - 1);

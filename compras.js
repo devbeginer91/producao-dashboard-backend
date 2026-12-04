@@ -261,6 +261,11 @@ const registrarCompras = (app, { db, pool, formatDateToLocalISO, criarClienteIma
     if (cnpj && cnpj.length !== 14 && cnpj.length !== 11) {
       return { erro: 'CNPJ deve ter 14 dígitos (ou CPF com 11).' };
     }
+    // Um ou mais e-mails (separados por vírgula, ponto e vírgula ou espaço): a cotação e o pedido
+    // vão pra todos. Guardado como "a@x.com, b@x.com".
+    const emails = String(body.email || '').split(/[\s,;]+/).map((e) => e.trim().toLowerCase()).filter(Boolean);
+    const emailInvalido = emails.find((e) => !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(e));
+    if (emailInvalido) return { erro: `E-mail inválido: ${emailInvalido}` };
     const uf = textoOuNulo(body.uf);
     const prazoTexto = textoOuNulo(body.prazoMedioEntrega);
     const prazo = prazoTexto === null ? null : parseInt(prazoTexto, 10);
@@ -272,7 +277,7 @@ const registrarCompras = (app, { db, pool, formatDateToLocalISO, criarClienteIma
         cnpj,
         razaoSocial,
         textoOuNulo(body.nomeFantasia),
-        textoOuNulo(body.email),
+        emails.length ? [...new Set(emails)].join(', ') : null,
         textoOuNulo(body.telefone),
         textoOuNulo(body.contato),
         textoOuNulo(body.cidade),
