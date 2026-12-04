@@ -17,6 +17,7 @@
 
 const { ImapFlow } = require('imapflow');
 const { simpleParser } = require('mailparser');
+const { gerarPedidoPdf } = require('./pedidoPdf');
 const XLSX = require('xlsx');
 const AnthropicSdk = require('@anthropic-ai/sdk');
 
@@ -354,22 +355,17 @@ const montarEmailPedido = (d) => {
   const corpo = [
     `Prezado(a) ${d.contato || d.nome_fantasia || d.razao_social},`,
     '',
-    `Aprovamos a sua proposta${d.codigo_envio ? ` da cotação ${d.codigo_envio}` : ''} e confirmamos o pedido de compra abaixo.`,
+    `Aprovamos a sua proposta${d.codigo_envio ? ` da cotação ${d.codigo_envio}` : ''}. Segue EM ANEXO (PDF) o nosso PEDIDO DE COMPRA ${codigo}.`,
     '',
-    `PEDIDO DE COMPRA ${codigo}`,
-    `Produto: ${d.descricao}`,
-    d.codigo_no_fornecedor ? `Seu código: ${d.codigo_no_fornecedor}` : null,
-    d.especificacao ? `Especificação: ${d.especificacao}` : null,
+    `Produto: ${d.descricao}${d.codigo_no_fornecedor ? ` (seu código: ${d.codigo_no_fornecedor})` : ''}`,
     `Quantidade: ${qtdBr(d.quantidade)} ${unidade}`,
     `Preço unitário: ${moedaBr(d.preco_unitario)} / ${unidade}${impostos.length ? ` (${impostos.join(', ')})` : ''}`,
     total != null ? `Valor total${impostos.some((t) => t.startsWith('+')) ? ' com impostos' : ''}: ${moedaBr(total)}` : null,
     prazo ? `Prazo de entrega combinado: ${prazo}` : null,
-    `Precisamos até: ${dataBr(d.data_necessidade)}`,
-    d.condicao_pagamento ? `Condição de pagamento: ${d.condicao_pagamento}` : null,
-    d.frete ? `Frete: ${d.frete}` : null,
     d.transportadora ? `Transportadora: ${d.transportadora}` : null,
     '',
-    `Por favor, CONFIRME O RECEBIMENTO deste pedido respondendo este e-mail e informe o número ${codigo} na nota fiscal.`,
+    `IMPORTANTE: o número deste pedido (${codigo}) deve constar na nota fiscal.`,
+    'Por favor, CONFIRME O RECEBIMENTO deste pedido respondendo este e-mail.',
     '',
     'Atenciosamente,',
     `Setor de Compras — ${NOME_EMPRESA}`,
@@ -769,6 +765,7 @@ const registrarRespostas = (app, { db, agora, erro500, contaImap, criarClienteIm
     db.get(
       `SELECT c.*, s.quantidade, s.data_necessidade, i.descricao, i.especificacao, i.unidade,
               f.razao_social, f.nome_fantasia, f.contato, f.transportadora, f.email AS fornecedor_email,
+              f.cnpj, f.telefone, f.cidade, f.uf,
               v.codigo_no_fornecedor, e.codigo AS codigo_envio, e.condicao_pagamento, e.frete
        FROM compras_cotacoes c
        JOIN compras_solicitacoes s ON s.id = c.solicitacao_id
@@ -785,6 +782,7 @@ const registrarRespostas = (app, { db, agora, erro500, contaImap, criarClienteIm
     const d = await buscarDadosPedido(cotacaoId);
     const { codigo, assunto, corpo } = montarEmailPedido(d);
     let status = 'enviado', erro = null, messageId = null;
+    const emissao = agora('pedido-pdf');
     if (!transporter || !emailRemetente) {
       status = 'erro';
       erro = 'E-mail de compras não configurado.';
@@ -799,6 +797,7 @@ const registrarRespostas = (app, { db, agora, erro500, contaImap, criarClienteIm
           to: d.fornecedor_email,
           subject: assunto,
           text: corpo,
+          attachments: [{ filename: `Pedido de Compra ${codigo}.pdf`, content: await gerarPedidoPdf(d, { codigo, emissao }), contentType: 'application/pdf' }],
           headers: { 'X-DCA-Pedido': codigo },
         });
         messageId = info?.messageId || null;
@@ -823,6 +822,20 @@ const registrarRespostas = (app, { db, agora, erro500, contaImap, criarClienteIm
       res.json({ ...montarEmailPedido(d), para: d.fornecedor_email, remetente: emailRemetente || null });
     } catch (error) {
       erro500(res, 'Erro ao montar pedido', error);
+    }
+  });
+
+  // O PDF do pedido (o mesmo que vai anexado no e-mail), pra conferir antes de aprovar.
+  app.get('/compras/cotacoes/:id/pedido/pdf', async (req, res) => {
+    try {
+      const d = await buscarDadosPedido(parseInt(req.params.id, 10));
+      if (!d) return res.status(404).json({ message: 'Cotação não encontrada.' });
+      const codigo = codigoPedido(d.id);
+      const pdf = await gerarPedidoPdf(d, { codigo, emissao: d.pedido_enviado_em || agora('pedido-pdf') });
+      res.set({ 'Content-Type': 'application/pdf', 'Content-Disposition': `inline; filename="Pedido de Compra ${codigo}.pdf"` });
+      res.send(pdf);
+    } catch (error) {
+      erro500(res, 'Erro ao gerar o PDF do pedido', error);
     }
   });
 
