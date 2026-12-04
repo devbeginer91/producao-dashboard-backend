@@ -22,7 +22,11 @@ const AnthropicSdk = require('@anthropic-ai/sdk');
 
 const Anthropic = AnthropicSdk.default || AnthropicSdk;
 
-const MODELO_IA = 'claude-opus-5-5';
+// Modelo da IA. Padrão: Haiku 5.5 (escolha do usuário — bem mais barato). Pra usar o Opus 5.5
+// (mais preciso em PDF bagunçado / conversão de unidade), defina COMPRAS_MODELO_IA=claude-opus-5-5 no Render.
+const modeloIA = () => process.env.COMPRAS_MODELO_IA || 'claude-haiku-5-5';
+// Fallback do servidor em caso de recusa: só existe nesses modelos (o Haiku não tem).
+const MODELOS_COM_FALLBACK = ['claude-opus-5-5', 'claude-sonnet-5-5', 'claude-fable-5-2', 'claude-fable-5-1', 'claude-opus-5'];
 const LIMITE_ANEXO_BYTES = 8 * 1024 * 1024;
 const MAX_ANEXOS = 6;
 const TIPOS_IMAGEM = ['image/png', 'image/jpeg', 'image/gif', 'image/webp'];
@@ -211,11 +215,12 @@ const extrairComIA = async ({ clienteIA, envio, itensPedidos, email }) => {
     (email.corpo || '(vazio)').slice(0, 60000),
   ].join('\n');
 
+  const modelo = modeloIA();
+  const comFallback = MODELOS_COM_FALLBACK.includes(modelo);
   const resposta = await clienteIA.beta.messages.create({
-    model: MODELO_IA,
+    model: modelo,
     max_tokens: 16000,
-    betas: ['server-side-fallback-2026-07-01'],
-    fallbacks: 'default',
+    ...(comFallback ? { betas: ['server-side-fallback-2026-07-01'], fallbacks: 'default' } : {}),
     output_config: { effort: 'medium', format: { type: 'json_schema', schema: SCHEMA_EXTRACAO } },
     system: INSTRUCOES_IA,
     messages: [{ role: 'user', content: [...blocos, { type: 'text', text: texto }] }],
