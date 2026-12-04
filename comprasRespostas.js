@@ -81,6 +81,10 @@ const inicializarTabelasRespostas = async (db) => {
     // a conversão que a IA fez pra unidade pedida (ex.: R$ 80,00 / milheiro).
     'preco_cotado NUMERIC(14, 6)',
     'unidade_cotada TEXT',
+    // Fornecedor escolhido: no máximo uma cotação aprovada por solicitação.
+    'aprovada BOOLEAN NOT NULL DEFAULT false',
+    'aprovada_em TEXT',
+    'aprovada_por TEXT',
   ];
   for (const c of colunasCotacao) await db.run(`ALTER TABLE compras_cotacoes ADD COLUMN IF NOT EXISTS ${c}`);
   const colunasEnvio = ['condicao_pagamento TEXT', 'frete TEXT', 'validade_proposta TEXT', 'observacoes_resposta TEXT', 'respondido_em TEXT'];
@@ -534,6 +538,9 @@ const registrarRespostas = (app, { db, agora, erro500, contaImap, criarClienteIm
           icmsStPercentual: c.icms_st_percentual == null ? null : Number(c.icms_st_percentual),
           icmsStValorUnitario: c.icms_st_valor_unitario == null ? null : Number(c.icms_st_valor_unitario),
           icmsStIncluso: c.icms_st_incluso,
+          aprovada: !!c.aprovada,
+          aprovadaEm: c.aprovada_em,
+          aprovadaPor: c.aprovada_por,
           precoCotado: c.preco_cotado == null ? null : Number(c.preco_cotado),
           unidadeCotada: c.unidade_cotada,
           prazoEntregaDias: c.prazo_entrega_dias,
@@ -563,6 +570,44 @@ const registrarRespostas = (app, { db, agora, erro500, contaImap, criarClienteIm
       });
     } catch (error) {
       erro500(res, 'Erro ao montar comparativo', error);
+    }
+  });
+
+  // Aprovar a cotação de um fornecedor = escolher de quem comprar. A solicitação vira "comprada"
+  // e as outras cotações dela deixam de ser a escolhida. Dá pra desfazer (rota abaixo).
+  app.post('/compras/cotacoes/:id/aprovar', async (req, res) => {
+    try {
+      const id = parseInt(req.params.id, 10);
+      const cot = await db.get('SELECT * FROM compras_cotacoes WHERE id = $1', [id]);
+      if (!cot) return res.status(404).json({ message: 'Cotação não encontrada.' });
+      const s = await db.get('SELECT id, status FROM compras_solicitacoes WHERE id = $1', [cot.solicitacao_id]);
+      if (!['em_cotacao', 'cotada'].includes(s.status)) {
+        return res.status(409).json({ message: s.status === 'comprada' ? 'Essa solicitação já tem um fornecedor aprovado. Desfaça a aprovação antes de escolher outro.' : 'Essa solicitação não está mais aberta.' });
+      }
+      if (cot.preco_unitario == null || cot.disponivel === false) {
+        return res.status(400).json({ message: 'Essa cotação não tem preço. Lance o preço pelo lápis antes de aprovar.' });
+      }
+      const quem = String(req.body?.aprovadoPor || '').trim().slice(0, 120) || null;
+      const quando = agora('aprovar-cotacao');
+      await db.run('UPDATE compras_cotacoes SET aprovada = false, aprovada_em = NULL, aprovada_por = NULL WHERE solicitacao_id = $1', [cot.solicitacao_id]);
+      await db.run('UPDATE compras_cotacoes SET aprovada = true, aprovada_em = $1, aprovada_por = $2 WHERE id = $3', [quando, quem, id]);
+      await db.run("UPDATE compras_solicitacoes SET status = 'comprada', atualizado_em = $1 WHERE id = $2", [quando, cot.solicitacao_id]);
+      res.json({ ok: true });
+    } catch (error) {
+      erro500(res, 'Erro ao aprovar cotação', error);
+    }
+  });
+
+  app.post('/compras/cotacoes/:id/desfazer-aprovacao', async (req, res) => {
+    try {
+      const id = parseInt(req.params.id, 10);
+      const cot = await db.get('SELECT * FROM compras_cotacoes WHERE id = $1', [id]);
+      if (!cot || !cot.aprovada) return res.status(404).json({ message: 'Essa cotação não está aprovada.' });
+      await db.run('UPDATE compras_cotacoes SET aprovada = false, aprovada_em = NULL, aprovada_por = NULL WHERE id = $1', [id]);
+      await db.run("UPDATE compras_solicitacoes SET status = 'cotada', atualizado_em = $1 WHERE id = $2 AND status = 'comprada'", [agora('desfazer-aprovacao'), cot.solicitacao_id]);
+      res.json({ ok: true });
+    } catch (error) {
+      erro500(res, 'Erro ao desfazer aprovação', error);
     }
   });
 

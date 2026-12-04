@@ -823,6 +823,13 @@ const registrarSolicitacoes = (app, { db, agora, erro500 }) => {
        GROUP BY v.item_id`
     );
     const comEmail = new Map(contagens.map((c) => [c.item_id, Number(c.qtd)]));
+    // Fornecedor aprovado (etapa 5). A coluna é criada logo depois das tabelas; se ainda não existir, segue sem.
+    const aprovadas = await db.all(
+      `SELECT c.solicitacao_id, c.preco_unitario, c.aprovada_em, f.nome_fantasia, f.razao_social
+       FROM compras_cotacoes c JOIN compras_fornecedores f ON f.id = c.fornecedor_id
+       WHERE c.aprovada = true`
+    ).catch(() => []);
+    const aprovadaPor = new Map(aprovadas.map((a) => [a.solicitacao_id, a]));
     return linhas.map((s) => ({
       id: s.id,
       itemId: s.item_id,
@@ -838,6 +845,7 @@ const registrarSolicitacoes = (app, { db, agora, erro500 }) => {
       criadoEm: s.criado_em,
       atualizadoEm: s.atualizado_em,
       fornecedoresParaCotacao: comEmail.get(s.item_id) || 0,
+      fornecedorAprovado: aprovadaPor.has(s.id) ? (aprovadaPor.get(s.id).nome_fantasia || aprovadaPor.get(s.id).razao_social) : null,
     }));
   };
 
