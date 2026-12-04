@@ -430,11 +430,21 @@ const registrarCompras = (app, { db, pool, formatDateToLocalISO, criarClienteIma
   app.get('/compras/itens', async (req, res) => {
     try {
       const linhas = await db.all('SELECT * FROM compras_itens ORDER BY ativo DESC, descricao');
-      const contagens = await db.all(
-        'SELECT item_id, COUNT(*) AS qtd FROM compras_item_fornecedor GROUP BY item_id'
+      // Fornecedores de cada item com o código/referência do produto em cada um.
+      const vinculos = await db.all(
+        `SELECT v.item_id, v.codigo_no_fornecedor, f.nome_fantasia, f.razao_social
+         FROM compras_item_fornecedor v JOIN compras_fornecedores f ON f.id = v.fornecedor_id
+         ORDER BY v.item_id, COALESCE(f.nome_fantasia, f.razao_social)`
       );
-      const qtdPorItem = new Map(contagens.map((c) => [c.item_id, Number(c.qtd)]));
-      res.json(linhas.map((i) => ({ ...mapearItem(i), qtdFornecedores: qtdPorItem.get(i.id) || 0 })));
+      const porItem = new Map();
+      for (const v of vinculos) {
+        if (!porItem.has(v.item_id)) porItem.set(v.item_id, []);
+        porItem.get(v.item_id).push({ nome: v.nome_fantasia || v.razao_social, codigo: v.codigo_no_fornecedor });
+      }
+      res.json(linhas.map((i) => {
+        const fornecedores = porItem.get(i.id) || [];
+        return { ...mapearItem(i), qtdFornecedores: fornecedores.length, fornecedores };
+      }));
     } catch (error) {
       erro500(res, 'Erro ao listar itens', error);
     }
