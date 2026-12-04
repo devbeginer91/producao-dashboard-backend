@@ -705,8 +705,15 @@ const registrarImportacaoXml = (app, { db, pool, agora, erro500 }) => {
         const t = agora('importar-xml');
 
         // Fornecedor: usa o existente (pelo CNPJ) e só completa campos vazios; senão cria.
-        let fornecedorId = nota.fornecedor.existenteId;
+        // Procura de novo aqui: outra nota DESTE MESMO envio pode ter acabado de cadastrá-lo
+        // (a análise rodou antes de qualquer nota ser gravada).
         const f = nota.fornecedor;
+        let fornecedorId = nota.fornecedor.existenteId;
+        if (!fornecedorId && f.cnpj) {
+          const recente = await client.query('SELECT id FROM compras_fornecedores WHERE cnpj = $1', [f.cnpj]);
+          fornecedorId = recente.rows[0]?.id || null;
+        }
+        const fornecedorJaNoEnvio = !nota.fornecedor.existenteId && Boolean(fornecedorId);
         if (fornecedorId) {
           await client.query(
             `UPDATE compras_fornecedores SET
@@ -738,7 +745,18 @@ const registrarImportacaoXml = (app, { db, pool, agora, erro500 }) => {
           if (d.acao === 'ignorar') { ignorados += 1; continue; }
 
           let itemId;
-          if (d.acao === 'vincular') {
+          // O mesmo produto pode ter vindo numa nota anterior DESTE envio (fornecedor novo, item
+          // acabou de ser criado): aí "criar" usa esse item em vez de duplicar.
+          const jaCriadoNoEnvio = fornecedorJaNoEnvio && d.acao !== 'vincular' && p.codigo
+            ? (await client.query(
+                'SELECT item_id FROM compras_item_fornecedor WHERE fornecedor_id = $1 AND LOWER(codigo_no_fornecedor) = LOWER($2)',
+                [fornecedorId, p.codigo]
+              )).rows[0]?.item_id
+            : null;
+          if (jaCriadoNoEnvio) {
+            itemId = jaCriadoNoEnvio;
+            vinculados += 1;
+          } else if (d.acao === 'vincular') {
             itemId = parseInt(d.itemId, 10);
             const existe = await client.query('SELECT id FROM compras_itens WHERE id = $1', [itemId]);
             if (!existe.rows[0]) throw new Error(`Item escolhido pro produto "${p.descricao}" não existe mais.`);
@@ -787,7 +805,7 @@ const registrarImportacaoXml = (app, { db, pool, agora, erro500 }) => {
         await client.query('COMMIT');
         resultado.push({
           arquivo: nota.arquivo, numero: nota.numero, status: 'importada',
-          fornecedorNovo: !nota.fornecedor.existenteId, itensCriados: criados, itensVinculados: vinculados, itensIgnorados: ignorados,
+          fornecedorNovo: !nota.fornecedor.existenteId && !fornecedorJaNoEnvio, itensCriados: criados, itensVinculados: vinculados, itensIgnorados: ignorados,
         });
       } catch (error) {
         await client.query('ROLLBACK').catch(() => {});
