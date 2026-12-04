@@ -167,7 +167,7 @@ const inicializarTabelasCompras = async (db) => {
   await db.run(`CREATE INDEX IF NOT EXISTS compras_historico_item_idx ON compras_historico_precos (item_id, data_compra)`);
 
   // ---- Etapa 3: solicitações de compra (um item por solicitação) ----
-  // status: aguardando_cotacao -> (etapa 4) em_cotacao -> (etapa 5) cotada -> comprada; ou cancelada.
+  // status: aguardando_cotacao -> (etapa 4) em_cotacao -> (etapa 5) cotada -> comprada -> recebida; ou cancelada.
   await db.run(`
     CREATE TABLE IF NOT EXISTS compras_solicitacoes (
       id SERIAL PRIMARY KEY,
@@ -182,6 +182,10 @@ const inicializarTabelasCompras = async (db) => {
     )
   `);
   await db.run(`CREATE INDEX IF NOT EXISTS compras_solicitacoes_status_idx ON compras_solicitacoes (status)`);
+  // Recebimento: depois de comprada, a solicitação fica "aguardando recebimento" até alguém
+  // clicar em Recebido (status recebida).
+  await db.run(`ALTER TABLE compras_solicitacoes ADD COLUMN IF NOT EXISTS recebida_em TEXT`);
+  await db.run(`ALTER TABLE compras_solicitacoes ADD COLUMN IF NOT EXISTS recebida_por TEXT`);
 
   // ---- Etapa 4: cotações por e-mail ----
   // Um ENVIO = um e-mail pra um fornecedor, que pode cobrir VÁRIAS solicitações (ex.: 3 cabos
@@ -888,7 +892,7 @@ const registrarImportacaoXml = (app, { db, pool, agora, erro500 }) => {
 // Admin e PCP criam (a tela fica no menu dos dois). Uma solicitação = um item, quantidade e
 // data de necessidade. Nasce "aguardando cotação"; as próximas etapas mudam o status quando
 // a cotação é enviada aos fornecedores e quando as respostas chegam.
-const STATUS_SOLICITACAO = ['aguardando_cotacao', 'em_cotacao', 'cotada', 'comprada', 'cancelada'];
+const STATUS_SOLICITACAO = ['aguardando_cotacao', 'em_cotacao', 'cotada', 'comprada', 'recebida', 'cancelada'];
 // Só dá pra editar/cancelar enquanto ninguém comprou; editar só antes de mandar cotação.
 const PODE_EDITAR = ['aguardando_cotacao'];
 const PODE_CANCELAR = ['aguardando_cotacao', 'em_cotacao', 'cotada'];
@@ -965,6 +969,8 @@ const registrarSolicitacoes = (app, { db, agora, erro500 }) => {
       solicitante: s.solicitante,
       criadoEm: s.criado_em,
       atualizadoEm: s.atualizado_em,
+      recebidaEm: s.recebida_em || null,
+      recebidaPor: s.recebida_por || null,
       fornecedoresParaCotacao: comEmail.get(s.item_id) || 0,
       fornecedorAprovado: aprovadaPor.has(s.id) ? (aprovadaPor.get(s.id).nome_fantasia || aprovadaPor.get(s.id).razao_social) : null,
     }));
@@ -1024,7 +1030,7 @@ const registrarSolicitacoes = (app, { db, agora, erro500 }) => {
       const atual = await db.get('SELECT status FROM compras_solicitacoes WHERE id = $1', [id]);
       if (!atual) return res.status(404).json({ message: 'Solicitação não encontrada' });
       if (!PODE_CANCELAR.includes(atual.status)) {
-        return res.status(409).json({ message: `Não dá pra cancelar uma solicitação ${atual.status === 'cancelada' ? 'já cancelada' : 'já comprada'}.` });
+        return res.status(409).json({ message: `Não dá pra cancelar uma solicitação ${atual.status === 'cancelada' ? 'já cancelada' : atual.status === 'recebida' ? 'já recebida' : 'já comprada'}.` });
       }
       await db.run(
         "UPDATE compras_solicitacoes SET status = 'cancelada', atualizado_em = $1 WHERE id = $2",
@@ -1033,6 +1039,44 @@ const registrarSolicitacoes = (app, { db, agora, erro500 }) => {
       res.json((await buscarSolicitacoes(id))[0]);
     } catch (error) {
       erro500(res, 'Erro ao cancelar solicitação', error);
+    }
+  });
+
+  // Recebido: a mercadoria da compra chegou. Só de "comprada" (aguardando recebimento).
+  app.put('/compras/solicitacoes/:id/receber', async (req, res) => {
+    const id = parseInt(req.params.id, 10);
+    try {
+      const atual = await db.get('SELECT status FROM compras_solicitacoes WHERE id = $1', [id]);
+      if (!atual) return res.status(404).json({ message: 'Solicitação não encontrada' });
+      if (atual.status !== 'comprada') {
+        return res.status(409).json({ message: atual.status === 'recebida' ? 'Essa compra já foi recebida.' : 'Só dá pra receber uma solicitação já comprada (com fornecedor aprovado).' });
+      }
+      const quando = agora('receber-solicitacao');
+      const quem = String(req.body?.recebidoPor || '').trim().slice(0, 120) || null;
+      await db.run(
+        "UPDATE compras_solicitacoes SET status = 'recebida', recebida_em = $1, recebida_por = $2, atualizado_em = $1 WHERE id = $3",
+        [quando, quem, id]
+      );
+      res.json((await buscarSolicitacoes(id))[0]);
+    } catch (error) {
+      erro500(res, 'Erro ao marcar como recebida', error);
+    }
+  });
+
+  // Desfazer recebimento (clicou por engano): volta para aguardando recebimento.
+  app.put('/compras/solicitacoes/:id/desfazer-recebimento', async (req, res) => {
+    const id = parseInt(req.params.id, 10);
+    try {
+      const atual = await db.get('SELECT status FROM compras_solicitacoes WHERE id = $1', [id]);
+      if (!atual) return res.status(404).json({ message: 'Solicitação não encontrada' });
+      if (atual.status !== 'recebida') return res.status(409).json({ message: 'Essa solicitação não está como recebida.' });
+      await db.run(
+        "UPDATE compras_solicitacoes SET status = 'comprada', recebida_em = NULL, recebida_por = NULL, atualizado_em = $1 WHERE id = $2",
+        [agora('desfazer-recebimento'), id]
+      );
+      res.json((await buscarSolicitacoes(id))[0]);
+    } catch (error) {
+      erro500(res, 'Erro ao desfazer recebimento', error);
     }
   });
 };

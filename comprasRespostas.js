@@ -886,6 +886,8 @@ const registrarRespostas = (app, { db, agora, erro500, contaImap, criarClienteIm
       const id = parseInt(req.params.id, 10);
       const cot = await db.get('SELECT * FROM compras_cotacoes WHERE id = $1', [id]);
       if (!cot || !cot.aprovada) return res.status(404).json({ message: 'Essa cotação não está aprovada.' });
+      const sol = await db.get('SELECT status FROM compras_solicitacoes WHERE id = $1', [cot.solicitacao_id]);
+      if (sol?.status === 'recebida') return res.status(409).json({ message: 'Essa compra já foi recebida. Desfaça o recebimento antes de desfazer a aprovação.' });
       await db.run(
         `UPDATE compras_cotacoes SET aprovada = false, aprovada_em = NULL, aprovada_por = NULL,
            pedido_codigo = NULL, pedido_status = NULL, pedido_enviado_em = NULL, pedido_message_id = NULL, pedido_erro = NULL
