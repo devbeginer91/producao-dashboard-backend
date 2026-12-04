@@ -887,16 +887,35 @@ const PODE_CANCELAR = ['aguardando_cotacao', 'em_cotacao', 'cotada'];
 const dataValida = (v) => /^\d{4}-\d{2}-\d{2}$/.test(String(v || '')) && !Number.isNaN(Date.parse(`${v}T00:00:00`));
 
 const registrarSolicitacoes = (app, { db, agora, erro500 }) => {
+  // Item: um da lista (itemId) OU uma descrição digitada (novoItemDescricao) que ainda não está
+  // cadastrada — aí o item é criado junto com a solicitação (categoria pela descrição).
   const validar = async (body) => {
-    const itemId = parseInt(body.itemId, 10);
-    if (!itemId) return { erro: 'Escolha o item.' };
-    const item = await db.get('SELECT id, ativo FROM compras_itens WHERE id = $1', [itemId]);
-    if (!item) return { erro: 'Item não encontrado.' };
-    if (!item.ativo) return { erro: 'Esse item está inativo.' };
     const quantidade = parseFloat(String(body.quantidade ?? '').replace(',', '.'));
+    const resto = { quantidade, dataNecessidade: body.dataNecessidade, observacoes: textoOuNulo(body.observacoes) };
+    const itemId = parseInt(body.itemId, 10);
+    const novaDescricao = textoOuNulo(body.novoItemDescricao);
+    if (!itemId && !novaDescricao) return { erro: 'Escolha o item ou digite a descrição dele.' };
     if (!Number.isFinite(quantidade) || quantidade <= 0) return { erro: 'Informe uma quantidade maior que zero.' };
     if (!dataValida(body.dataNecessidade)) return { erro: 'Informe a data em que o item é necessário.' };
-    return { itemId, quantidade, dataNecessidade: body.dataNecessidade, observacoes: textoOuNulo(body.observacoes) };
+    if (itemId) {
+      const item = await db.get('SELECT id, ativo FROM compras_itens WHERE id = $1', [itemId]);
+      if (!item) return { erro: 'Item não encontrado.' };
+      if (!item.ativo) return { erro: 'Esse item está inativo.' };
+      return { itemId, ...resto };
+    }
+    return { novoItem: { descricao: novaDescricao.slice(0, 300), unidade: textoOuNulo(body.novoItemUnidade) }, ...resto };
+  };
+
+  // Cria o item digitado na solicitação (ou reaproveita um com a mesma descrição exata).
+  const garantirItem = async (v, t) => {
+    if (v.itemId) return { itemId: v.itemId, itemCriado: false };
+    const igual = await db.get('SELECT id, ativo FROM compras_itens WHERE LOWER(descricao) = LOWER($1) ORDER BY ativo DESC, id LIMIT 1', [v.novoItem.descricao]);
+    if (igual) return { itemId: igual.id, itemCriado: false };
+    const novo = await db.get(
+      `INSERT INTO compras_itens (descricao, unidade, categoria, criado_em, atualizado_em) VALUES ($1, $2, $3, $4, $4) RETURNING id`,
+      [v.novoItem.descricao, v.novoItem.unidade, sugerirCategoria(v.novoItem.descricao), t]
+    );
+    return { itemId: novo.id, itemCriado: true };
   };
 
   const buscarSolicitacoes = async (filtroId = null) => {
@@ -955,12 +974,13 @@ const registrarSolicitacoes = (app, { db, agora, erro500 }) => {
       const v = await validar(req.body || {});
       if (v.erro) return res.status(400).json({ message: v.erro });
       const t = agora('criar-solicitacao');
+      const { itemId, itemCriado } = await garantirItem(v, t);
       const row = await db.get(
         `INSERT INTO compras_solicitacoes (item_id, quantidade, data_necessidade, observacoes, status, solicitante, criado_em, atualizado_em)
          VALUES ($1, $2, $3, $4, 'aguardando_cotacao', $5, $6, $6) RETURNING id`,
-        [v.itemId, v.quantidade, v.dataNecessidade, v.observacoes, textoOuNulo(req.body.solicitante), t]
+        [itemId, v.quantidade, v.dataNecessidade, v.observacoes, textoOuNulo(req.body.solicitante), t]
       );
-      res.status(201).json((await buscarSolicitacoes(row.id))[0]);
+      res.status(201).json({ ...(await buscarSolicitacoes(row.id))[0], itemCriado });
     } catch (error) {
       erro500(res, 'Erro ao criar solicitação', error);
     }
@@ -976,12 +996,14 @@ const registrarSolicitacoes = (app, { db, agora, erro500 }) => {
       }
       const v = await validar(req.body || {});
       if (v.erro) return res.status(400).json({ message: v.erro });
+      const t = agora('editar-solicitacao');
+      const { itemId, itemCriado } = await garantirItem(v, t);
       await db.run(
         `UPDATE compras_solicitacoes SET item_id = $1, quantidade = $2, data_necessidade = $3, observacoes = $4, atualizado_em = $5
          WHERE id = $6`,
-        [v.itemId, v.quantidade, v.dataNecessidade, v.observacoes, agora('editar-solicitacao'), id]
+        [itemId, v.quantidade, v.dataNecessidade, v.observacoes, t, id]
       );
-      res.json((await buscarSolicitacoes(id))[0]);
+      res.json({ ...(await buscarSolicitacoes(id))[0], itemCriado });
     } catch (error) {
       erro500(res, 'Erro ao editar solicitação', error);
     }
