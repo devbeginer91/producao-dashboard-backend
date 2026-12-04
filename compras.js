@@ -39,6 +39,7 @@ const mapearFornecedor = (f) => ({
   condicaoPagamento: f.condicao_pagamento,
   prazoMedioEntrega: f.prazo_medio_entrega,
   observacoes: f.observacoes,
+  transportadora: f.transportadora || null,
   ativo: f.ativo,
   criadoEm: f.criado_em,
   atualizadoEm: f.atualizado_em,
@@ -82,6 +83,8 @@ const inicializarTabelasCompras = async (db) => {
   `);
   // CNPJ único quando informado (só dígitos). Fornecedor sem CNPJ continua permitido.
   await db.run(`CREATE UNIQUE INDEX IF NOT EXISTS compras_fornecedores_cnpj_uk ON compras_fornecedores (cnpj) WHERE cnpj IS NOT NULL`);
+  // Empresa de frete (transportadora) que o fornecedor usa pra entregar — vai no pedido de compra.
+  await db.run(`ALTER TABLE compras_fornecedores ADD COLUMN IF NOT EXISTS transportadora TEXT`);
 
   await db.run(`
     CREATE TABLE IF NOT EXISTS compras_itens (
@@ -285,6 +288,7 @@ const registrarCompras = (app, { db, pool, formatDateToLocalISO, criarClienteIma
         textoOuNulo(body.condicaoPagamento),
         prazo,
         textoOuNulo(body.observacoes),
+        textoOuNulo(body.transportadora),
       ],
       cnpj,
     };
@@ -347,8 +351,8 @@ const registrarCompras = (app, { db, pool, formatDateToLocalISO, criarClienteIma
       const t = agora('criar-fornecedor');
       const row = await db.get(
         `INSERT INTO compras_fornecedores (cnpj, razao_social, nome_fantasia, email, telefone, contato, cidade, uf,
-           condicao_pagamento, prazo_medio_entrega, observacoes, criado_em, atualizado_em)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $12) RETURNING *`,
+           condicao_pagamento, prazo_medio_entrega, observacoes, transportadora, criado_em, atualizado_em)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $13) RETURNING *`,
         [...valores, t]
       );
       res.status(201).json(mapearFornecedor(row));
@@ -370,8 +374,8 @@ const registrarCompras = (app, { db, pool, formatDateToLocalISO, criarClienteIma
       const row = await db.get(
         `UPDATE compras_fornecedores SET cnpj = $1, razao_social = $2, nome_fantasia = $3, email = $4, telefone = $5,
            contato = $6, cidade = $7, uf = $8, condicao_pagamento = $9, prazo_medio_entrega = $10,
-           observacoes = $11, ativo = $12, atualizado_em = $13
-         WHERE id = $14 RETURNING *`,
+           observacoes = $11, transportadora = $12, ativo = $13, atualizado_em = $14
+         WHERE id = $15 RETURNING *`,
         [...valores, ativo, agora('editar-fornecedor'), id]
       );
       if (!row) return res.status(404).json({ message: 'Fornecedor não encontrado' });

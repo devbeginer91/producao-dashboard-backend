@@ -367,6 +367,7 @@ const montarEmailPedido = (d) => {
     `Precisamos até: ${dataBr(d.data_necessidade)}`,
     d.condicao_pagamento ? `Condição de pagamento: ${d.condicao_pagamento}` : null,
     d.frete ? `Frete: ${d.frete}` : null,
+    d.transportadora ? `Transportadora: ${d.transportadora}` : null,
     '',
     `Por favor, CONFIRME O RECEBIMENTO deste pedido respondendo este e-mail e informe o número ${codigo} na nota fiscal.`,
     '',
@@ -767,7 +768,7 @@ const registrarRespostas = (app, { db, agora, erro500, contaImap, criarClienteIm
   const buscarDadosPedido = (cotacaoId) =>
     db.get(
       `SELECT c.*, s.quantidade, s.data_necessidade, i.descricao, i.especificacao, i.unidade,
-              f.razao_social, f.nome_fantasia, f.contato, f.email AS fornecedor_email,
+              f.razao_social, f.nome_fantasia, f.contato, f.transportadora, f.email AS fornecedor_email,
               v.codigo_no_fornecedor, e.codigo AS codigo_envio, e.condicao_pagamento, e.frete
        FROM compras_cotacoes c
        JOIN compras_solicitacoes s ON s.id = c.solicitacao_id
