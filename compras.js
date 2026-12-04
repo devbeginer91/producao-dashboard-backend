@@ -231,7 +231,7 @@ const contaImapCompras = () => ({
   pass: process.env.COMPRAS_EMAIL_PASS,
 });
 
-const registrarCompras = (app, { db, pool, formatDateToLocalISO, criarClienteImap, clienteIA, ...contaPadrao }) => {
+const registrarCompras = (app, { db, pool, formatDateToLocalISO, criarClienteImap, clienteIA, criarNotificacao, ...contaPadrao }) => {
   const { transporter, emailRemetente } = contaEmailCompras(contaPadrao);
   inicializarTabelasCompras(db)
     .then(() => inicializarTabelasRespostas(db))
@@ -536,7 +536,7 @@ const registrarCompras = (app, { db, pool, formatDateToLocalISO, criarClienteIma
   registrarImportacaoXml(app, { db, pool, agora, erro500 });
   registrarSolicitacoes(app, { db, agora, erro500 });
   registrarCotacoes(app, { db, agora, erro500, transporter, emailRemetente });
-  registrarRespostas(app, { db, agora, erro500, contaImap: contaImapCompras(), criarClienteImap, clienteIA, transporter, emailRemetente });
+  registrarRespostas(app, { db, agora, erro500, contaImap: contaImapCompras(), criarClienteImap, clienteIA, transporter, emailRemetente, criarNotificacao });
 };
 
 // ---------- Etapa 2: importação de XML de NF-e de compra ----------

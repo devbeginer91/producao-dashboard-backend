@@ -243,6 +243,12 @@ const extrairComIA = async ({ clienteIA, envio, itensPedidos, email }) => {
   return JSON.parse(bloco.text);
 };
 
+// Datas gravadas no banco são texto no horário de Brasília ('2026-12-04 09:58:14').
+const dataLocal = (texto) => new Date(`${String(texto).slice(0, 19).replace(' ', 'T')}-03:00`);
+// Confirmação de leitura, resposta automática de férias etc. — nem chega na IA.
+const ehAvisoAutomatico = (assunto) =>
+  /^\s*(read|lida|lido|leitura|auto(matic)?[ -]?reply|resposta autom[áa]tica|out of office|fora do escrit[óo]rio|ausente|aus[êe]ncia|f[ée]rias|delivery status|undeliverable|n[ãa]o entregue)\b/i.test(String(assunto || ''));
+
 // ---------- IMAP ----------
 // Busca na caixa de entrada os e-mails desde `desde` e devolve só os que podem ser resposta
 // de cotação (o filtro barato é pelo envelope; o conteúdo só é baixado dos candidatos).
@@ -320,7 +326,7 @@ const montarEmailPedido = (d) => {
   return { codigo, assunto, corpo };
 };
 
-const registrarRespostas = (app, { db, agora, erro500, contaImap, criarClienteImap, clienteIA, transporter, emailRemetente }) => {
+const registrarRespostas = (app, { db, agora, erro500, contaImap, criarClienteImap, clienteIA, transporter, emailRemetente, criarNotificacao }) => {
   const imapConfigurado = Boolean(criarClienteImap || (contaImap?.user && contaImap?.pass));
   const fabricaImap = criarClienteImap || (() => new ImapFlow({
     host: contaImap.host,
@@ -350,8 +356,17 @@ const registrarRespostas = (app, { db, agora, erro500, contaImap, criarClienteIm
   };
   let verificando = false;
 
-  const enviosPendentes = () =>
-    db.all("SELECT * FROM compras_cotacao_envios WHERE status = 'enviada' AND respondido_em IS NULL ORDER BY enviado_em");
+  // Envios que ainda valem a pena ler: têm pelo menos uma solicitação que não foi cancelada nem
+  // comprada. Cotação de pedido cancelado/comprado não gasta IA nem prende e-mail do fornecedor.
+  const enviosAtivos = async () => {
+    const envios = await db.all("SELECT * FROM compras_cotacao_envios WHERE status = 'enviada' ORDER BY enviado_em");
+    const vivos = await db.all(
+      `SELECT DISTINCT c.envio_id FROM compras_cotacoes c JOIN compras_solicitacoes s ON s.id = c.solicitacao_id
+       WHERE s.status IN ('aguardando_cotacao', 'em_cotacao', 'cotada')`
+    );
+    const ids = new Set(vivos.map((v) => v.envio_id));
+    return envios.filter((e) => ids.has(e.id));
+  };
 
   const casarEnvio = (email, envios, todosEnvios) => {
     const cod = String(email.assunto || '').match(/COT-(\d{6})/i);
@@ -365,7 +380,11 @@ const registrarRespostas = (app, { db, agora, erro500, contaImap, criarClienteIm
       if (e) return e;
     }
     if (contaImap?.user && email.remetente === emailMinusculo(contaImap.user)) return null;
-    const doRemetente = envios.filter((x) => emailMinusculo(x.email_destino) === email.remetente);
+    // Sem código nem In-Reply-To: só vale e-mail do fornecedor que chegou DEPOIS da cotação
+    // (senão notas fiscais e outros e-mails antigos do mesmo endereço viram "resposta").
+    const recebido = email.data ? email.data.getTime() : null;
+    const doRemetente = envios.filter((x) => emailMinusculo(x.email_destino) === email.remetente
+      && (recebido == null || recebido >= dataLocal(x.enviado_em).getTime()));
     return doRemetente.length === 1 ? doRemetente[0] : null;
   };
 
@@ -428,13 +447,20 @@ const registrarRespostas = (app, { db, agora, erro500, contaImap, criarClienteIm
   };
 
   const verificar = async () => {
-    const pendentes = await enviosPendentes();
+    const ativos = await enviosAtivos();
+    const pendentes = ativos.filter((e) => !e.respondido_em);
     if (pendentes.length === 0) return { lidos: 0, processadas: [], mensagem: 'Nenhuma cotação aguardando resposta.' };
     const todosEnvios = await db.all("SELECT * FROM compras_cotacao_envios WHERE status = 'enviada'");
+    const idsAtivos = new Set(ativos.map((e) => e.id));
     const jaLidas = await db.all("SELECT message_id FROM compras_respostas WHERE status <> 'erro'");
     const lidas = new Set(jaLidas.map((r) => r.message_id));
     const idsEnviados = new Set(todosEnvios.map((e) => normalizarMessageId(e.message_id)).filter(Boolean));
-    const enderecosPendentes = new Set(pendentes.map((e) => emailMinusculo(e.email_destino)));
+    // Endereço do fornecedor -> quando a cotação mais antiga dele foi enviada.
+    const enviadoPorEndereco = new Map();
+    for (const e of pendentes) {
+      const end = emailMinusculo(e.email_destino);
+      if (!enviadoPorEndereco.has(end)) enviadoPorEndereco.set(end, dataLocal(e.enviado_em).getTime());
+    }
     const desde = new Date(`${pendentes[0].enviado_em.slice(0, 10)}T00:00:00`);
     desde.setDate(desde.getDate() - 1);
 
@@ -445,9 +471,21 @@ const registrarRespostas = (app, { db, agora, erro500, contaImap, criarClienteIm
       // de Compras, como num teste) é reconhecida pelo Message-ID guardado no envio, não pelo remetente —
       // assim uma RESPOSTA enviada da mesma conta continua sendo lida.
       if (idsEnviados.has(id)) return false;
+      if (ehAvisoAutomatico(env.subject)) return false;
       const de = emailMinusculo(env.from?.[0]?.address);
       const daPropriaConta = contaImap?.user && de === emailMinusculo(contaImap.user);
-      return /COT-\d{6}/i.test(env.subject || '') || idsEnviados.has(normalizarMessageId(env.inReplyTo)) || (!daPropriaConta && enderecosPendentes.has(de));
+      const cod = String(env.subject || '').match(/COT-(\d{6})/i);
+      if (cod) {
+        const envio = todosEnvios.find((x) => x.codigo === `COT-${cod[1]}`);
+        return Boolean(envio && idsAtivos.has(envio.id));
+      }
+      if (idsEnviados.has(normalizarMessageId(env.inReplyTo))) {
+        const envio = todosEnvios.find((x) => normalizarMessageId(x.message_id) === normalizarMessageId(env.inReplyTo));
+        return Boolean(envio && idsAtivos.has(envio.id));
+      }
+      if (daPropriaConta || !enviadoPorEndereco.has(de)) return false;
+      const data = env.date ? new Date(env.date).getTime() : null;
+      return data == null || data >= enviadoPorEndereco.get(de);
     };
     let emails;
     try {
@@ -467,6 +505,7 @@ const registrarRespostas = (app, { db, agora, erro500, contaImap, criarClienteIm
         assunto: m.subject || '',
         recebidoEm: m.date ? m.date.toLocaleString('sv-SE', { timeZone: 'America/Sao_Paulo' }).slice(0, 19) : null,
         corpo: m.text || '',
+        data: m.date || null,
         inReplyTo: m.inReplyTo,
         references: Array.isArray(m.references) ? m.references : m.references ? [m.references] : [],
         anexos: m.attachments || [],
@@ -475,7 +514,7 @@ const registrarRespostas = (app, { db, agora, erro500, contaImap, criarClienteIm
       if (!email.messageId || lidas.has(email.messageId)) continue;
       const base = { messageId: email.messageId, remetente: email.remetente, assunto: email.assunto, recebidoEm: email.recebidoEm,
         corpo: email.corpo.slice(0, 100000), anexos: email.nomesAnexos.join(', ') || null };
-      const envio = casarEnvio(email, pendentes, todosEnvios);
+      const envio = casarEnvio(email, pendentes, todosEnvios.filter((e) => idsAtivos.has(e.id)));
       if (!envio) {
         await gravarResposta({ ...base, envioId: null, extracao: null, status: 'sem_vinculo', erro: null });
         processadas.push({ assunto: email.assunto, remetente: email.remetente, status: 'sem_vinculo' });
@@ -506,8 +545,49 @@ const registrarRespostas = (app, { db, agora, erro500, contaImap, criarClienteIm
         processadas.push({ assunto: email.assunto, remetente: email.remetente, codigo: envio.codigo, status: 'erro', erro: e.message });
       }
     }
+    await notificarRespostas(processadas);
     return { lidos: emails.length, processadas };
   };
+
+  // Sino do app (e push no celular): avisa cada resposta lida com valores.
+  const notificarRespostas = async (processadas) => {
+    if (!criarNotificacao) return;
+    for (const p of processadas.filter((x) => x.status === 'processada')) {
+      const envio = await db.get(
+        `SELECT f.razao_social, f.nome_fantasia FROM compras_cotacao_envios e
+         JOIN compras_fornecedores f ON f.id = e.fornecedor_id WHERE e.codigo = $1`,
+        [p.codigo]
+      ).catch(() => null);
+      const nome = envio ? envio.nome_fantasia || envio.razao_social : p.remetente;
+      await criarNotificacao({
+        tipo: 'compras_resposta',
+        titulo: 'Resposta de cotação',
+        mensagem: `${nome} respondeu a ${p.codigo}${p.itensGravados ? ` (${p.itensGravados} item(ns))` : ''}. Veja o comparativo.`,
+        rota: '/compras/solicitacoes',
+      }).catch(() => {});
+    }
+  };
+
+  // Verificação automática: a cada N minutos (COMPRAS_VERIFICAR_MINUTOS, padrão 10; 0 desliga),
+  // só se houver cotação esperando resposta. Usa a mesma trava do botão.
+  const verificarEmSegundoPlano = async () => {
+    if (verificando || !imapConfigurado || !obterIA()) return;
+    verificando = true;
+    try {
+      const r = await verificar();
+      const n = r.processadas.filter((p) => p.status === 'processada').length;
+      if (n) console.log(`Compras: ${n} resposta(s) de cotação lida(s) automaticamente.`);
+    } catch (e) {
+      console.error('Compras: verificação automática falhou:', e.message);
+    } finally {
+      verificando = false;
+    }
+  };
+  const minutos = Number(process.env.COMPRAS_VERIFICAR_MINUTOS ?? 10);
+  if (!clienteIA && Number.isFinite(minutos) && minutos > 0) {
+    const timer = setInterval(verificarEmSegundoPlano, minutos * 60 * 1000);
+    if (timer.unref) timer.unref();
+  }
 
   app.post('/compras/respostas/verificar', async (req, res) => {
     if (!imapConfigurado) return res.status(503).json({ message: 'Caixa de e-mail de Compras não configurada (COMPRAS_EMAIL_USER/COMPRAS_EMAIL_PASS).' });

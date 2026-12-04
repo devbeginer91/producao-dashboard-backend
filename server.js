@@ -4831,7 +4831,7 @@ app.post('/enviar-email', async (req, res) => {
 
 // Módulo de Compras (cadastros de itens/fornecedores e, nas próximas etapas, XML, solicitações e cotações).
 const { registrarCompras } = require('./compras');
-registrarCompras(app, { db, pool, formatDateToLocalISO, transporter, emailRemetente: process.env.EMAIL_USER });
+registrarCompras(app, { db, pool, formatDateToLocalISO, transporter, emailRemetente: process.env.EMAIL_USER, criarNotificacao });
 
 app.listen(PORT, '0.0.0.0', () => {
   console.log(`Servidor rodando na porta ${PORT}`);
