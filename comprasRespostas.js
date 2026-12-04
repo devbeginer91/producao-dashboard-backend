@@ -85,6 +85,12 @@ const inicializarTabelasRespostas = async (db) => {
     'aprovada BOOLEAN NOT NULL DEFAULT false',
     'aprovada_em TEXT',
     'aprovada_por TEXT',
+    // Pedido de compra mandado ao fornecedor ao aprovar (código PED-000123 = id da cotação).
+    'pedido_codigo TEXT',
+    'pedido_status TEXT',
+    'pedido_enviado_em TEXT',
+    'pedido_message_id TEXT',
+    'pedido_erro TEXT',
   ];
   for (const c of colunasCotacao) await db.run(`ALTER TABLE compras_cotacoes ADD COLUMN IF NOT EXISTS ${c}`);
   const colunasEnvio = ['condicao_pagamento TEXT', 'frete TEXT', 'validade_proposta TEXT', 'observacoes_resposta TEXT', 'respondido_em TEXT'];
@@ -264,7 +270,57 @@ const buscarEmailsCandidatos = async ({ criarClienteImap, desde, ehCandidato }) 
   return emails;
 };
 
-const registrarRespostas = (app, { db, agora, erro500, contaImap, criarClienteImap, clienteIA }) => {
+// ---------- Pedido de compra (e-mail ao fornecedor aprovado) ----------
+const NOME_EMPRESA = 'DCA Chicotes Elétricos';
+const codigoPedido = (cotacaoId) => `PED-${String(cotacaoId).padStart(6, '0')}`;
+const moedaBr = (v) => (v == null ? '—' : Number(v).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL', minimumFractionDigits: 2, maximumFractionDigits: 4 }));
+const dataBr = (iso) => {
+  const m = String(iso || '').match(/^(\d{4})-(\d{2})-(\d{2})/);
+  return m ? `${m[3]}/${m[2]}/${m[1]}` : '—';
+};
+const qtdBr = (n) => Number(n).toLocaleString('pt-BR', { maximumFractionDigits: 4 });
+const pctBr = (n) => `${Number(n).toLocaleString('pt-BR', { maximumFractionDigits: 2 })}%`;
+
+// d = linha de compras_cotacoes + dados da solicitação, item, fornecedor e envio (ver buscarDadosPedido).
+const montarEmailPedido = (d) => {
+  const codigo = codigoPedido(d.id);
+  const unidade = d.unidade || 'un';
+  const impostos = [];
+  if (d.ipi_percentual != null) impostos.push(d.ipi_incluso === true ? `IPI incluso (${pctBr(d.ipi_percentual)})` : `+ ${pctBr(d.ipi_percentual)} de IPI`);
+  if (d.icms_st_valor_unitario != null || d.icms_st_percentual != null) {
+    const v = d.icms_st_valor_unitario != null ? moedaBr(d.icms_st_valor_unitario) : pctBr(d.icms_st_percentual);
+    impostos.push(d.icms_st_incluso === true ? `ICMS-ST incluso (${v})` : `+ ICMS-ST ${v}`);
+  }
+  const precoFinal = calcularPrecoFinal(d);
+  const total = precoFinal == null ? null : Math.round(precoFinal * Number(d.quantidade) * 100) / 100;
+  const prazo = d.prazo_entrega_dias == null ? null : d.prazo_entrega_dias === 0 ? 'pronta entrega' : `${d.prazo_entrega_dias} dia(s)`;
+  const assunto = `[${codigo}] Pedido de Compra ${NOME_EMPRESA} – ${d.descricao}`;
+  const corpo = [
+    `Prezado(a) ${d.contato || d.nome_fantasia || d.razao_social},`,
+    '',
+    `Aprovamos a sua proposta${d.codigo_envio ? ` da cotação ${d.codigo_envio}` : ''} e confirmamos o pedido de compra abaixo.`,
+    '',
+    `PEDIDO DE COMPRA ${codigo}`,
+    `Produto: ${d.descricao}`,
+    d.codigo_no_fornecedor ? `Seu código: ${d.codigo_no_fornecedor}` : null,
+    d.especificacao ? `Especificação: ${d.especificacao}` : null,
+    `Quantidade: ${qtdBr(d.quantidade)} ${unidade}`,
+    `Preço unitário: ${moedaBr(d.preco_unitario)} / ${unidade}${impostos.length ? ` (${impostos.join(', ')})` : ''}`,
+    total != null ? `Valor total${impostos.some((t) => t.startsWith('+')) ? ' com impostos' : ''}: ${moedaBr(total)}` : null,
+    prazo ? `Prazo de entrega combinado: ${prazo}` : null,
+    `Precisamos até: ${dataBr(d.data_necessidade)}`,
+    d.condicao_pagamento ? `Condição de pagamento: ${d.condicao_pagamento}` : null,
+    d.frete ? `Frete: ${d.frete}` : null,
+    '',
+    `Por favor, CONFIRME O RECEBIMENTO deste pedido respondendo este e-mail e informe o número ${codigo} na nota fiscal.`,
+    '',
+    'Atenciosamente,',
+    `Setor de Compras — ${NOME_EMPRESA}`,
+  ].filter((l) => l !== null).join('\n');
+  return { codigo, assunto, corpo };
+};
+
+const registrarRespostas = (app, { db, agora, erro500, contaImap, criarClienteImap, clienteIA, transporter, emailRemetente }) => {
   const imapConfigurado = Boolean(criarClienteImap || (contaImap?.user && contaImap?.pass));
   const fabricaImap = criarClienteImap || (() => new ImapFlow({
     host: contaImap.host,
@@ -541,6 +597,10 @@ const registrarRespostas = (app, { db, agora, erro500, contaImap, criarClienteIm
           aprovada: !!c.aprovada,
           aprovadaEm: c.aprovada_em,
           aprovadaPor: c.aprovada_por,
+          pedidoCodigo: c.pedido_codigo,
+          pedidoStatus: c.pedido_status,
+          pedidoEnviadoEm: c.pedido_enviado_em,
+          pedidoErro: c.pedido_erro,
           precoCotado: c.preco_cotado == null ? null : Number(c.preco_cotado),
           unidadeCotada: c.unidade_cotada,
           prazoEntregaDias: c.prazo_entrega_dias,
@@ -573,6 +633,79 @@ const registrarRespostas = (app, { db, agora, erro500, contaImap, criarClienteIm
     }
   });
 
+  const buscarDadosPedido = (cotacaoId) =>
+    db.get(
+      `SELECT c.*, s.quantidade, s.data_necessidade, i.descricao, i.especificacao, i.unidade,
+              f.razao_social, f.nome_fantasia, f.contato, f.email AS fornecedor_email,
+              v.codigo_no_fornecedor, e.codigo AS codigo_envio, e.condicao_pagamento, e.frete
+       FROM compras_cotacoes c
+       JOIN compras_solicitacoes s ON s.id = c.solicitacao_id
+       JOIN compras_itens i ON i.id = s.item_id
+       JOIN compras_fornecedores f ON f.id = c.fornecedor_id
+       JOIN compras_cotacao_envios e ON e.id = c.envio_id
+       LEFT JOIN compras_item_fornecedor v ON v.item_id = i.id AND v.fornecedor_id = c.fornecedor_id
+       WHERE c.id = $1`,
+      [cotacaoId]
+    );
+
+  // Manda o e-mail do pedido e grava o resultado na cotação. Nunca lança: devolve {status, erro}.
+  const enviarPedido = async (cotacaoId) => {
+    const d = await buscarDadosPedido(cotacaoId);
+    const { codigo, assunto, corpo } = montarEmailPedido(d);
+    let status = 'enviado', erro = null, messageId = null;
+    if (!transporter || !emailRemetente) {
+      status = 'erro';
+      erro = 'E-mail de compras não configurado.';
+    } else if (!d.fornecedor_email) {
+      status = 'erro';
+      erro = 'Fornecedor sem e-mail cadastrado.';
+    } else {
+      try {
+        const info = await transporter.sendMail({
+          from: `"Compras ${NOME_EMPRESA}" <${emailRemetente}>`,
+          replyTo: emailRemetente,
+          to: d.fornecedor_email,
+          subject: assunto,
+          text: corpo,
+          headers: { 'X-DCA-Pedido': codigo },
+        });
+        messageId = info?.messageId || null;
+      } catch (e) {
+        status = 'erro';
+        erro = e.message;
+        console.error(`Erro ao enviar pedido ${codigo}:`, e.message);
+      }
+    }
+    await db.run(
+      `UPDATE compras_cotacoes SET pedido_codigo = $1, pedido_status = $2, pedido_enviado_em = $3, pedido_message_id = $4, pedido_erro = $5
+       WHERE id = $6`,
+      [codigo, status, status === 'enviado' ? agora('enviar-pedido') : null, messageId, erro, cotacaoId]
+    );
+    return { codigo, status, erro, email: d.fornecedor_email };
+  };
+
+  app.get('/compras/cotacoes/:id/pedido/previa', async (req, res) => {
+    try {
+      const d = await buscarDadosPedido(parseInt(req.params.id, 10));
+      if (!d) return res.status(404).json({ message: 'Cotação não encontrada.' });
+      res.json({ ...montarEmailPedido(d), para: d.fornecedor_email, remetente: emailRemetente || null });
+    } catch (error) {
+      erro500(res, 'Erro ao montar pedido', error);
+    }
+  });
+
+  // Reenvio (ex.: o envio falhou na hora de aprovar).
+  app.post('/compras/cotacoes/:id/pedido/enviar', async (req, res) => {
+    try {
+      const id = parseInt(req.params.id, 10);
+      const cot = await db.get('SELECT aprovada FROM compras_cotacoes WHERE id = $1', [id]);
+      if (!cot || !cot.aprovada) return res.status(409).json({ message: 'Só dá pra enviar pedido de uma cotação aprovada.' });
+      res.json(await enviarPedido(id));
+    } catch (error) {
+      erro500(res, 'Erro ao enviar pedido', error);
+    }
+  });
+
   // Aprovar a cotação de um fornecedor = escolher de quem comprar. A solicitação vira "comprada"
   // e as outras cotações dela deixam de ser a escolhida. Dá pra desfazer (rota abaixo).
   app.post('/compras/cotacoes/:id/aprovar', async (req, res) => {
@@ -592,7 +725,9 @@ const registrarRespostas = (app, { db, agora, erro500, contaImap, criarClienteIm
       await db.run('UPDATE compras_cotacoes SET aprovada = false, aprovada_em = NULL, aprovada_por = NULL WHERE solicitacao_id = $1', [cot.solicitacao_id]);
       await db.run('UPDATE compras_cotacoes SET aprovada = true, aprovada_em = $1, aprovada_por = $2 WHERE id = $3', [quando, quem, id]);
       await db.run("UPDATE compras_solicitacoes SET status = 'comprada', atualizado_em = $1 WHERE id = $2", [quando, cot.solicitacao_id]);
-      res.json({ ok: true });
+      // A aprovação vale mesmo se o e-mail falhar; aí a tela oferece "Reenviar pedido".
+      const pedido = req.body?.enviarPedido ? await enviarPedido(id) : null;
+      res.json({ ok: true, pedido });
     } catch (error) {
       erro500(res, 'Erro ao aprovar cotação', error);
     }
@@ -603,7 +738,12 @@ const registrarRespostas = (app, { db, agora, erro500, contaImap, criarClienteIm
       const id = parseInt(req.params.id, 10);
       const cot = await db.get('SELECT * FROM compras_cotacoes WHERE id = $1', [id]);
       if (!cot || !cot.aprovada) return res.status(404).json({ message: 'Essa cotação não está aprovada.' });
-      await db.run('UPDATE compras_cotacoes SET aprovada = false, aprovada_em = NULL, aprovada_por = NULL WHERE id = $1', [id]);
+      await db.run(
+        `UPDATE compras_cotacoes SET aprovada = false, aprovada_em = NULL, aprovada_por = NULL,
+           pedido_codigo = NULL, pedido_status = NULL, pedido_enviado_em = NULL, pedido_message_id = NULL, pedido_erro = NULL
+         WHERE id = $1`,
+        [id]
+      );
       await db.run("UPDATE compras_solicitacoes SET status = 'cotada', atualizado_em = $1 WHERE id = $2 AND status = 'comprada'", [agora('desfazer-aprovacao'), cot.solicitacao_id]);
       res.json({ ok: true });
     } catch (error) {
@@ -653,4 +793,4 @@ const registrarRespostas = (app, { db, agora, erro500, contaImap, criarClienteIm
   });
 };
 
-module.exports = { registrarRespostas, inicializarTabelasRespostas, SCHEMA_EXTRACAO, idDaReferencia, montarAnexosParaIA, calcularPrecoFinal };
+module.exports = { registrarRespostas, inicializarTabelasRespostas, SCHEMA_EXTRACAO, idDaReferencia, montarAnexosParaIA, calcularPrecoFinal, montarEmailPedido };

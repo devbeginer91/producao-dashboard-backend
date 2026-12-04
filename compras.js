@@ -536,7 +536,7 @@ const registrarCompras = (app, { db, pool, formatDateToLocalISO, criarClienteIma
   registrarImportacaoXml(app, { db, pool, agora, erro500 });
   registrarSolicitacoes(app, { db, agora, erro500 });
   registrarCotacoes(app, { db, agora, erro500, transporter, emailRemetente });
-  registrarRespostas(app, { db, agora, erro500, contaImap: contaImapCompras(), criarClienteImap, clienteIA });
+  registrarRespostas(app, { db, agora, erro500, contaImap: contaImapCompras(), criarClienteImap, clienteIA, transporter, emailRemetente });
 };
 
 // ---------- Etapa 2: importação de XML de NF-e de compra ----------
