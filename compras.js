@@ -462,7 +462,7 @@ const registrarCompras = (app, { db, pool, formatDateToLocalISO, criarClienteIma
         [id]
       );
       const historico = await db.all(
-        `SELECT h.data_compra, h.quantidade, h.unidade, h.valor_unitario, h.valor_total, h.descricao_na_nota,
+        `SELECT h.data_compra, h.quantidade, h.unidade, h.valor_unitario, h.valor_total, h.descricao_na_nota, h.cotacao_id,
                 n.numero AS nota_numero, f.razao_social, f.nome_fantasia
          FROM compras_historico_precos h
          LEFT JOIN compras_notas n ON n.id = h.nota_id
@@ -481,6 +481,7 @@ const registrarCompras = (app, { db, pool, formatDateToLocalISO, criarClienteIma
           valorTotal: h.valor_total == null ? null : Number(h.valor_total),
           descricaoNaNota: h.descricao_na_nota,
           notaNumero: h.nota_numero,
+          pedidoCodigo: h.cotacao_id ? `PED-${String(h.cotacao_id).padStart(6, '0')}` : null,
           fornecedor: h.nome_fantasia || h.razao_social,
         })),
         ...mapearItem(item),

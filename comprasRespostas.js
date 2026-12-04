@@ -113,6 +113,54 @@ const inicializarTabelasRespostas = async (db) => {
     )
   `);
   await db.run('CREATE UNIQUE INDEX IF NOT EXISTS compras_respostas_message_id_idx ON compras_respostas (message_id)');
+  // Histórico de preço também recebe as compras APROVADAS no comparativo (não só notas de XML).
+  await db.run('ALTER TABLE compras_historico_precos ADD COLUMN IF NOT EXISTS cotacao_id INTEGER');
+  // Aprovações feitas antes disso entram no histórico agora (uma vez: só as que ainda não estão).
+  const aprovadas = await db.all('SELECT id FROM compras_cotacoes WHERE aprovada = true');
+  const jaNoHistorico = new Set((await db.all('SELECT cotacao_id FROM compras_historico_precos WHERE cotacao_id IS NOT NULL')).map((h) => h.cotacao_id));
+  for (const a of aprovadas) if (!jaNoHistorico.has(a.id)) await registrarPrecoAprovado(db, a.id);
+};
+
+// Último preço do item = a compra mais recente do histórico (nota ou pedido aprovado).
+const recalcularUltimoPreco = async (db, itemId) => {
+  const ultima = await db.get(
+    'SELECT valor_unitario, data_compra FROM compras_historico_precos WHERE item_id = $1 ORDER BY data_compra DESC, id DESC LIMIT 1',
+    [itemId]
+  );
+  await db.run('UPDATE compras_itens SET ultimo_preco = $1, data_ultima_compra = $2 WHERE id = $3',
+    [ultima ? ultima.valor_unitario : null, ultima ? ultima.data_compra : null, itemId]);
+};
+
+// Grava no histórico a compra aprovada (preço sem impostos, como nas notas) e atualiza o último preço.
+const registrarPrecoAprovado = async (db, cotacaoId) => {
+  const c = await db.get(
+    `SELECT c.id, c.fornecedor_id, c.preco_unitario, c.aprovada_em, s.item_id, s.quantidade, i.unidade, v.codigo_no_fornecedor
+     FROM compras_cotacoes c
+     JOIN compras_solicitacoes s ON s.id = c.solicitacao_id
+     JOIN compras_itens i ON i.id = s.item_id
+     LEFT JOIN compras_item_fornecedor v ON v.item_id = s.item_id AND v.fornecedor_id = c.fornecedor_id
+     WHERE c.id = $1`,
+    [cotacaoId]
+  );
+  if (!c || c.preco_unitario == null) return;
+  await db.run('DELETE FROM compras_historico_precos WHERE cotacao_id = $1', [cotacaoId]);
+  const preco = Number(c.preco_unitario);
+  const qtd = Number(c.quantidade);
+  await db.run(
+    `INSERT INTO compras_historico_precos (item_id, fornecedor_id, nota_id, cotacao_id, codigo_no_fornecedor, descricao_na_nota,
+       unidade, quantidade, valor_unitario, valor_total, data_compra)
+     VALUES ($1, $2, NULL, $3, $4, NULL, $5, $6, $7, $8, $9)`,
+    [c.item_id, c.fornecedor_id, c.id, c.codigo_no_fornecedor, c.unidade, qtd, preco, Math.round(preco * qtd * 100) / 100, c.aprovada_em]
+  );
+  await recalcularUltimoPreco(db, c.item_id);
+};
+
+// Desfazer aprovação: tira a compra do histórico e volta o último preço.
+const removerPrecoAprovado = async (db, cotacaoId) => {
+  const h = await db.get('SELECT item_id FROM compras_historico_precos WHERE cotacao_id = $1', [cotacaoId]);
+  if (!h) return;
+  await db.run('DELETE FROM compras_historico_precos WHERE cotacao_id = $1', [cotacaoId]);
+  await recalcularUltimoPreco(db, h.item_id);
 };
 
 // ---------- IA ----------
@@ -802,9 +850,12 @@ const registrarRespostas = (app, { db, agora, erro500, contaImap, criarClienteIm
       }
       const quem = String(req.body?.aprovadoPor || '').trim().slice(0, 120) || null;
       const quando = agora('aprovar-cotacao');
+      const outras = await db.all('SELECT id FROM compras_cotacoes WHERE solicitacao_id = $1 AND aprovada = true AND id <> $2', [cot.solicitacao_id, id]);
+      for (const o of outras) await removerPrecoAprovado(db, o.id);
       await db.run('UPDATE compras_cotacoes SET aprovada = false, aprovada_em = NULL, aprovada_por = NULL WHERE solicitacao_id = $1', [cot.solicitacao_id]);
       await db.run('UPDATE compras_cotacoes SET aprovada = true, aprovada_em = $1, aprovada_por = $2 WHERE id = $3', [quando, quem, id]);
       await db.run("UPDATE compras_solicitacoes SET status = 'comprada', atualizado_em = $1 WHERE id = $2", [quando, cot.solicitacao_id]);
+      await registrarPrecoAprovado(db, id);
       // A aprovação vale mesmo se o e-mail falhar; aí a tela oferece "Reenviar pedido".
       const pedido = req.body?.enviarPedido ? await enviarPedido(id) : null;
       res.json({ ok: true, pedido });
@@ -825,6 +876,7 @@ const registrarRespostas = (app, { db, agora, erro500, contaImap, criarClienteIm
         [id]
       );
       await db.run("UPDATE compras_solicitacoes SET status = 'cotada', atualizado_em = $1 WHERE id = $2 AND status = 'comprada'", [agora('desfazer-aprovacao'), cot.solicitacao_id]);
+      await removerPrecoAprovado(db, id);
       res.json({ ok: true });
     } catch (error) {
       erro500(res, 'Erro ao desfazer aprovação', error);
