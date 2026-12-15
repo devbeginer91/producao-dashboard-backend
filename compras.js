@@ -895,6 +895,11 @@ const registrarImportacaoXml = (app, { db, pool, agora, erro500 }) => {
 const STATUS_SOLICITACAO = ['aguardando_cotacao', 'em_cotacao', 'cotada', 'comprada', 'recebida', 'cancelada'];
 // Só dá pra editar/cancelar enquanto ninguém comprou; editar só antes de mandar cotação.
 const PODE_EDITAR = ['aguardando_cotacao'];
+// Depois de mandada a cotação ainda dá pra corrigir quantidade, data e observações (ex.: digitou
+// 6000 num item em milheiro querendo dizer peças) — o preço cotado é unitário, então o total do
+// comparativo se recalcula sozinho. O item não troca (as cotações são daquele item) e, depois de
+// aprovada, nada muda: o pedido já saiu com a quantidade (desfaz a aprovação antes).
+const PODE_CORRIGIR_COTADA = ['em_cotacao', 'cotada'];
 const PODE_CANCELAR = ['aguardando_cotacao', 'em_cotacao', 'cotada'];
 
 const dataValida = (v) => /^\d{4}-\d{2}-\d{2}$/.test(String(v || '')) && !Number.isNaN(Date.parse(`${v}T00:00:00`));
@@ -1004,10 +1009,29 @@ const registrarSolicitacoes = (app, { db, agora, erro500 }) => {
   app.put('/compras/solicitacoes/:id', async (req, res) => {
     const id = parseInt(req.params.id, 10);
     try {
-      const atual = await db.get('SELECT status FROM compras_solicitacoes WHERE id = $1', [id]);
+      const atual = await db.get('SELECT status, item_id FROM compras_solicitacoes WHERE id = $1', [id]);
       if (!atual) return res.status(404).json({ message: 'Solicitação não encontrada' });
+      if (PODE_CORRIGIR_COTADA.includes(atual.status)) {
+        // O item tem que ser o mesmo (o inativo também passa: a cotação já foi feita).
+        const corpo = { ...(req.body || {}), itemId: atual.item_id, novoItemDescricao: null };
+        if (parseInt(req.body?.itemId, 10) !== atual.item_id || textoOuNulo(req.body?.novoItemDescricao)) {
+          return res.status(409).json({ message: 'Essa solicitação já foi cotada: dá pra corrigir quantidade, data e observações, mas não o item. Para outro item, cancele e crie uma nova.' });
+        }
+        const quantidade = parseFloat(String(corpo.quantidade ?? '').replace(',', '.'));
+        if (!Number.isFinite(quantidade) || quantidade <= 0) return res.status(400).json({ message: 'Informe uma quantidade maior que zero.' });
+        if (!dataValida(corpo.dataNecessidade)) return res.status(400).json({ message: 'Informe a data em que o item é necessário.' });
+        await db.run(
+          'UPDATE compras_solicitacoes SET quantidade = $1, data_necessidade = $2, observacoes = $3, atualizado_em = $4 WHERE id = $5',
+          [quantidade, corpo.dataNecessidade, textoOuNulo(corpo.observacoes), agora('corrigir-solicitacao-cotada'), id]
+        );
+        return res.json({ ...(await buscarSolicitacoes(id))[0], itemCriado: false });
+      }
       if (!PODE_EDITAR.includes(atual.status)) {
-        return res.status(409).json({ message: 'Só dá pra editar enquanto a solicitação está aguardando cotação.' });
+        return res.status(409).json({
+          message: atual.status === 'comprada'
+            ? 'Essa solicitação já tem fornecedor aprovado e o pedido saiu com essa quantidade. Desfaça a aprovação no comparativo antes de corrigir.'
+            : 'Essa solicitação não pode mais ser editada.',
+        });
       }
       const v = await validar(req.body || {});
       if (v.erro) return res.status(400).json({ message: v.erro });
