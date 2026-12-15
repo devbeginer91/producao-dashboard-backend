@@ -73,6 +73,31 @@ const calcularTempoSegundos = (inicio, fim = formatDateToLocalISO(new Date())) =
   return diffMs < 0 ? 0 : Math.round(diffMs / 1000);
 };
 
+// Registro dos trechos de trabalho (execucoes_trechos). Best-effort de propósito: um erro aqui
+// só vai pro log, nunca impede o colaborador de iniciar/pausar/retomar/concluir.
+const abrirTrechos = async (execucaoIds, inicio) => {
+  const ids = execucaoIds.filter(Boolean);
+  if (ids.length === 0) return;
+  try {
+    await db.run('UPDATE execucoes_trechos SET fim = $2 WHERE execucao_id = ANY($1::int[]) AND fim IS NULL', [ids, inicio]);
+    for (const id of ids) {
+      await db.run('INSERT INTO execucoes_trechos (execucao_id, inicio) VALUES ($1, $2)', [id, inicio]);
+    }
+  } catch (error) {
+    console.error('Erro ao registrar início de trecho de execução:', error.message);
+  }
+};
+
+const fecharTrechos = async (execucaoIds, fim) => {
+  const ids = execucaoIds.filter(Boolean);
+  if (ids.length === 0) return;
+  try {
+    await db.run('UPDATE execucoes_trechos SET fim = $2 WHERE execucao_id = ANY($1::int[]) AND fim IS NULL', [ids, fim]);
+  } catch (error) {
+    console.error('Erro ao registrar fim de trecho de execução:', error.message);
+  }
+};
+
 app.use((req, res, next) => {
   res.setHeader(
     "Content-Security-Policy",
@@ -289,6 +314,20 @@ const initializeDatabase = async () => {
     // sobrescrita ao retomar, então sem isso não dá pra saber até onde dá pra recuar o
     // horário de uma pausa ao corrigi-la. Pausas anteriores a essa coluna ficam NULL.
     await db.run(`ALTER TABLE execucoes_etapa ADD COLUMN IF NOT EXISTS inicioUltimoTrecho TEXT`);
+
+    // Cada período contínuo em que uma execução ficou em andamento (iniciar/retomar → pausar/
+    // concluir). Só serve pro relatório dividir o tempo por dia quando a etapa atravessa dias;
+    // o tempo da execução continua vindo de tempoAcumulado. Execuções anteriores a essa tabela
+    // não têm trechos (ou têm só os últimos) e o relatório trata como aproximadas.
+    await db.run(`
+      CREATE TABLE IF NOT EXISTS execucoes_trechos (
+        id SERIAL PRIMARY KEY,
+        execucao_id INTEGER NOT NULL REFERENCES execucoes_etapa(id) ON DELETE CASCADE,
+        inicio TEXT NOT NULL,
+        fim TEXT
+      )
+    `);
+    await db.run('CREATE INDEX IF NOT EXISTS idx_execucoes_trechos_execucao ON execucoes_trechos (execucao_id)');
 
     // Prioridade/ordem migrou de itens_pedidos pra pedidos (item.prioritario fica sem uso a partir daqui)
     await db.run(`ALTER TABLE pedidos ADD COLUMN IF NOT EXISTS prioritario INTEGER DEFAULT 0`);
@@ -772,9 +811,35 @@ app.get('/colaboradores/:id/execucoes', async (req, res) => {
   }
 });
 
-// Relatório do que o colaborador fez num período (dia, mês ou ano): todas as execuções
-// iniciadas entre "de" e "ate" (datas AAAA-MM-DD, inclusivas), com OS, item e etapa.
-// Em andamento conta o tempo até agora.
+// "AAAA-MM-DD" do dia seguinte, sem passar pelo fuso do servidor.
+const diaSeguinte = (dia) => {
+  const [a, m, d] = dia.split('-').map(Number);
+  return new Date(Date.UTC(a, m - 1, d + 1)).toISOString().slice(0, 10);
+};
+
+// Quebra um trecho [inicio, fim] (datas "AAAA-MM-DD HH:mm:ss") em pedaços de um dia cada.
+const dividirTrechoPorDia = (inicio, fim) => {
+  // Trecho de duração zero (pausou no mesmo segundo) ainda marca presença no dia.
+  if (inicio >= fim) return [{ dia: inicio.slice(0, 10), inicio, fim: inicio, segundos: 0 }];
+  const pedacos = [];
+  let atual = inicio;
+  while (atual < fim) {
+    const dia = atual.slice(0, 10);
+    const fimDoDia = `${diaSeguinte(dia)} 00:00:00`;
+    const fimPedaco = fim < fimDoDia ? fim : fimDoDia;
+    pedacos.push({ dia, inicio: atual, fim: fimPedaco, segundos: calcularTempoSegundos(atual, fimPedaco) });
+    atual = fimPedaco;
+  }
+  return pedacos;
+};
+
+// Relatório do que o colaborador fez num período (dia, mês ou ano), entre "de" e "ate"
+// (AAAA-MM-DD, inclusivos), com OS, item e etapa. Uma linha por execução por dia:
+// - execução com todos os trechos registrados: o tempo é dividido pelos dias em que ela
+//   realmente rodou (etapa que atravessou dias aparece em cada dia com a sua parte);
+// - execução antiga (sem trechos, ou trechos que não batem com o tempo acumulado — ex: correção
+//   manual): uma linha só no dia em que começou com o tempo inteiro, marcada como aproximada
+//   quando terminou/pausou em outro dia.
 app.get('/colaboradores/:id/execucoes-periodo', async (req, res) => {
   const formatoData = /^\d{4}-\d{2}-\d{2}$/;
   const { de, ate } = req.query;
@@ -797,35 +862,106 @@ app.get('/colaboradores/:id/execucoes-periodo', async (req, res) => {
        LEFT JOIN chicotes c ON c.id = ec.chicote_id
        LEFT JOIN itens_pedidos ip ON ip.id = ex.item_pedido_id
        LEFT JOIN pedidos p ON p.id = ip.pedido_id
-       WHERE ex.colaborador_id = $1 AND LEFT(ex.inicio, 10) BETWEEN $2 AND $3
+       WHERE ex.colaborador_id = $1
+         AND (LEFT(ex.inicio, 10) BETWEEN $2 AND $3
+              OR EXISTS (SELECT 1 FROM execucoes_trechos t
+                         WHERE t.execucao_id = ex.id AND LEFT(t.inicio, 10) <= $3
+                           AND (t.fim IS NULL OR LEFT(t.fim, 10) >= $2)))
        ORDER BY ex.inicio ASC`,
       [req.params.id, de, ate]
     );
+    const trechos = execucoes.length === 0 ? [] : await db.all(
+      'SELECT execucao_id, inicio, fim FROM execucoes_trechos WHERE execucao_id = ANY($1::int[]) ORDER BY inicio ASC, id ASC',
+      [execucoes.map((ex) => ex.id)]
+    );
+    const trechosPorExecucao = new Map();
+    trechos.forEach((t) => {
+      if (!trechosPorExecucao.has(t.execucao_id)) trechosPorExecucao.set(t.execucao_id, []);
+      trechosPorExecucao.get(t.execucao_id).push(t);
+    });
+
     const agora = formatDateToLocalISO(new Date(), 'execucoes-periodo');
+    const linhas = [];
+    execucoes.forEach((ex) => {
+      const tempoAcumulado = Number(ex.tempoacumulado) || 0;
+      let tempoTotal = tempoAcumulado;
+      if (ex.status === 'em_andamento') tempoTotal += calcularTempoSegundos(ex.datapausada || ex.inicio, agora);
+      const base = {
+        id: ex.id,
+        status: ex.status,
+        inicio: ex.inicio,
+        dataPausada: ex.status === 'pausado' ? ex.datapausada : null,
+        dataConclusao: ex.dataconclusao,
+        tempoTotalSegundos: Math.round(tempoTotal),
+        quantidadeProduzida: ex.quantidadeproduzida,
+        quantidadePedido: ex.quantidadepedido,
+        etapaNome: ex.etapanome,
+        etapaOrdem: ex.etapaordem,
+        cliente: ex.cliente,
+        codigoItemCliente: ex.codigoitemcliente,
+        codigoDesenho: ex.codigodesenho,
+        pedidoId: ex.pedidoid,
+        empresa: ex.empresa,
+        numeroOS: ex.numeroos,
+      };
+
+      // Trechos completos = o primeiro começa junto com a execução, só o último pode estar
+      // aberto (e só se ela estiver em andamento) e a soma bate com o tempo acumulado.
+      const lista = trechosPorExecucao.get(ex.id) || [];
+      const fechados = lista.filter((t) => t.fim);
+      const abertos = lista.filter((t) => !t.fim);
+      const somaFechados = fechados.reduce((soma, t) => soma + calcularTempoSegundos(t.inicio, t.fim), 0);
+      const completos = lista.length > 0
+        && lista[0].inicio === ex.inicio
+        && abertos.length === (ex.status === 'em_andamento' ? 1 : 0)
+        && (abertos.length === 0 || abertos[0] === lista[lista.length - 1])
+        && Math.abs(somaFechados - tempoAcumulado) <= 2 * Math.max(1, fechados.length);
+
+      if (!completos) {
+        const dia = ex.inicio.slice(0, 10);
+        if (dia < de || dia > ate) return;
+        const fimConhecido = ex.dataconclusao || (ex.status === 'pausado' ? ex.datapausada : null);
+        const ultimoDia = ex.status === 'em_andamento' ? agora.slice(0, 10) : (fimConhecido || ex.inicio).slice(0, 10);
+        linhas.push({
+          ...base,
+          dia,
+          inicioNoDia: ex.inicio,
+          fimNoDia: fimConhecido,
+          tempoSegundos: Math.round(tempoTotal),
+          aproximado: ultimoDia !== dia,
+          outrosDias: ultimoDia !== dia,
+        });
+        return;
+      }
+
+      const porDia = new Map();
+      lista.forEach((t) => {
+        dividirTrechoPorDia(t.inicio, t.fim || agora).forEach((pedaco) => {
+          const atual = porDia.get(pedaco.dia) || { inicio: pedaco.inicio, fim: pedaco.fim, segundos: 0 };
+          atual.fim = pedaco.fim;
+          atual.segundos += pedaco.segundos;
+          porDia.set(pedaco.dia, atual);
+        });
+      });
+      porDia.forEach((pedaco, dia) => {
+        if (dia < de || dia > ate) return;
+        linhas.push({
+          ...base,
+          dia,
+          inicioNoDia: pedaco.inicio,
+          // Trecho ainda aberto termina "agora" — não mostra como fim.
+          fimNoDia: ex.status === 'em_andamento' && pedaco.fim === agora ? null : pedaco.fim,
+          tempoSegundos: pedaco.segundos,
+          aproximado: false,
+          outrosDias: porDia.size > 1,
+        });
+      });
+    });
+    linhas.sort((a, b) => (a.dia === b.dia ? a.inicioNoDia.localeCompare(b.inicioNoDia) : a.dia.localeCompare(b.dia)));
+
     res.json({
       colaborador: { id: colaborador.id, nome: colaborador.nome, matricula: colaborador.matricula },
-      execucoes: execucoes.map((ex) => {
-        let tempoSegundos = Number(ex.tempoacumulado) || 0;
-        if (ex.status === 'em_andamento') tempoSegundos += calcularTempoSegundos(ex.datapausada || ex.inicio, agora);
-        return {
-          id: ex.id,
-          status: ex.status,
-          inicio: ex.inicio,
-          dataPausada: ex.status === 'pausado' ? ex.datapausada : null,
-          dataConclusao: ex.dataconclusao,
-          tempoSegundos: Math.round(tempoSegundos),
-          quantidadeProduzida: ex.quantidadeproduzida,
-          quantidadePedido: ex.quantidadepedido,
-          etapaNome: ex.etapanome,
-          etapaOrdem: ex.etapaordem,
-          cliente: ex.cliente,
-          codigoItemCliente: ex.codigoitemcliente,
-          codigoDesenho: ex.codigodesenho,
-          pedidoId: ex.pedidoid,
-          empresa: ex.empresa,
-          numeroOS: ex.numeroos,
-        };
-      }),
+      execucoes: linhas,
     });
   } catch (error) {
     console.error('Erro ao buscar execuções do colaborador no período:', error.message);
@@ -3469,6 +3605,7 @@ app.post('/execucoes-etapa/iniciar', async (req, res) => {
     resultadoStatusChanges = statusUpdateResult.rowCount;
 
     await client.query('COMMIT');
+    await abrirTrechos([execucao.id, execucaoMesclada?.id], agora);
   } catch (error) {
     await client.query('ROLLBACK').catch(() => {});
     console.error('Erro ao iniciar etapa:', error.message);
@@ -3571,8 +3708,10 @@ app.put('/execucoes-etapa/:id/pausar', async (req, res) => {
       for (const irma of irmas) {
         const tempoIrma = (Number(irma.tempoacumulado) || 0) + calcularTempoSegundos(irma.datapausada || irma.inicio, agora);
         await db.run("UPDATE execucoes_etapa SET status = 'pausado', tempoAcumulado = $1, dataPausada = $2, inicioUltimoTrecho = $3 WHERE id = $4", [tempoIrma, agora, irma.datapausada || irma.inicio, irma.id]);
+        await fecharTrechos([irma.id], agora);
       }
     }
+    await fecharTrechos([id], agora);
 
     res.json({ id, status: 'pausado', tempoAcumulado: Math.round(novoTempo) });
   } catch (error) {
@@ -3596,6 +3735,21 @@ app.put('/execucoes-etapa/:id/pausar-retroativo', async (req, res) => {
     return res.status(400).json({ message: 'Informe o horário da pausa (fim) no formato AAAA-MM-DDTHH:mm.' });
   }
   const fim = `${match[1]} ${match[2]}${match[3] || ':00'}`;
+
+  // Em andamento: fecha o trecho aberto no horário informado. Já pausada: move o fim do
+  // último trecho fechado pro horário novo.
+  const ajustarFimTrecho = async (ex, novoFim) => {
+    if (ex.status === 'em_andamento') return fecharTrechos([ex.id], novoFim);
+    try {
+      await db.run(
+        `UPDATE execucoes_trechos SET fim = $2
+         WHERE id = (SELECT id FROM execucoes_trechos WHERE execucao_id = $1 AND fim IS NOT NULL ORDER BY id DESC LIMIT 1)`,
+        [ex.id, novoFim]
+      );
+    } catch (error) {
+      console.error('Erro ao ajustar fim de trecho de execução:', error.message);
+    }
+  };
 
   // Início do trecho que a pausa encerra e o novo tempo acumulado, pra uma execução do grupo.
   const calcularPausa = (ex) => {
@@ -3627,6 +3781,7 @@ app.put('/execucoes-etapa/:id/pausar-retroativo', async (req, res) => {
       "UPDATE execucoes_etapa SET status = 'pausado', tempoAcumulado = $1, dataPausada = $2, inicioUltimoTrecho = $3 WHERE id = $4",
       [novoTempo, fim, inicioTrecho, id]
     );
+    await ajustarFimTrecho(exec, fim);
 
     // Etapa mesclada usa o mesmo cronômetro — a pausa vale pro grupo inteiro, no mesmo horário.
     if (exec.grupoexecucaoid) {
@@ -3640,6 +3795,7 @@ app.put('/execucoes-etapa/:id/pausar-retroativo', async (req, res) => {
           "UPDATE execucoes_etapa SET status = 'pausado', tempoAcumulado = $1, dataPausada = $2, inicioUltimoTrecho = $3 WHERE id = $4",
           [pausaIrma.tempo, fim, pausaIrma.inicioTrecho, irma.id]
         );
+        await ajustarFimTrecho(irma, fim);
       }
     }
 
@@ -3681,14 +3837,17 @@ app.put('/execucoes-etapa/:id/retomar', async (req, res) => {
     await client.query("UPDATE execucoes_etapa SET status = 'em_andamento', dataPausada = $1 WHERE id = $2", [agora, id]);
 
     // Etapa mesclada retoma junto, no mesmo instante.
+    let idsRetomadas = [id];
     if (exec.grupoexecucaoid) {
-      await client.query(
-        "UPDATE execucoes_etapa SET status = 'em_andamento', dataPausada = $1 WHERE grupoExecucaoId = $2 AND id != $3 AND status = 'pausado'",
+      const irmasResult = await client.query(
+        "UPDATE execucoes_etapa SET status = 'em_andamento', dataPausada = $1 WHERE grupoExecucaoId = $2 AND id != $3 AND status = 'pausado' RETURNING id",
         [agora, exec.grupoexecucaoid, id]
       );
+      idsRetomadas = idsRetomadas.concat(irmasResult.rows.map((r) => r.id));
     }
 
     await client.query('COMMIT');
+    await abrirTrechos(idsRetomadas, agora);
     res.json({ id, status: 'em_andamento', tempoAcumuladoBase: Math.round(Number(exec.tempoacumulado) || 0), referenciaInicio: agora });
   } catch (error) {
     await client.query('ROLLBACK').catch(() => {});
@@ -3751,6 +3910,7 @@ app.put('/execucoes-etapa/:id/concluir', async (req, res) => {
         "UPDATE execucoes_etapa SET status = 'concluido', tempoAcumulado = $1, dataConclusao = $2, quantidadeProduzida = $3 WHERE id = $4",
         [tempoFinal, agora, quantidadeProduzida, execAtual.id]
       );
+      if (execAtual.status === 'em_andamento') await fecharTrechos([execAtual.id], agora);
 
       const restante = restanteAntes != null ? Math.max(0, restanteAntes - quantidadeProduzida) : null;
       const etapaCompleta = restanteAntes == null || restanteAntes - quantidadeProduzida <= 0;
@@ -3906,12 +4066,15 @@ app.put('/execucoes-etapa/:id/reabrir', async (req, res) => {
     );
 
     // Reabre a etapa mesclada junto, senão o grupo fica com uma perna concluída e outra não.
+    let idsReabertas = [id];
     if (exec.grupoexecucaoid) {
-      await db.run(
-        "UPDATE execucoes_etapa SET status = 'em_andamento', dataPausada = $1, dataConclusao = NULL, quantidadeProduzida = NULL WHERE grupoExecucaoId = $2 AND id != $3 AND status = 'concluido'",
+      const irmas = await db.all(
+        "UPDATE execucoes_etapa SET status = 'em_andamento', dataPausada = $1, dataConclusao = NULL, quantidadeProduzida = NULL WHERE grupoExecucaoId = $2 AND id != $3 AND status = 'concluido' RETURNING id",
         [agora, exec.grupoexecucaoid, id]
       );
+      idsReabertas = idsReabertas.concat(irmas.map((r) => r.id));
     }
+    await abrirTrechos(idsReabertas, agora);
 
     // Reabrir uma etapa é retomar produção — o pedido não pode ficar preso em "novo"/"concluido"
     // com uma etapa rodando de novo (foi exatamente isso que aconteceu na OS 937: reabriu a
@@ -4397,6 +4560,9 @@ app.put('/pedidos/:id', async (req, res) => {
 
   const tempoFinal = pausado === '1' ? Number(tempoPausado) : Number(tempo);
   const empresaResolvida = empresa ? await resolverNomeEmpresa(empresa) : empresa;
+  // Execuções em andamento fechadas por concluir o pedido — trechos fechados depois do COMMIT.
+  const trechosParaFechar = [];
+  let dataFechamentoTrechos = null;
 
   const client = await pool.connect();
 
@@ -4506,6 +4672,8 @@ app.put('/pedidos/:id', async (req, res) => {
           let tempoFinal = Number(exec.tempoacumulado) || 0;
           if (exec.status === 'em_andamento') {
             tempoFinal += calcularTempoSegundos(exec.datapausada || exec.inicio, dataEdicao);
+            trechosParaFechar.push(exec.id);
+            dataFechamentoTrechos = dataEdicao;
           }
           await client.query(
             "UPDATE execucoes_etapa SET status = 'concluido', tempoAcumulado = $1, dataConclusao = $2, quantidadeProduzida = COALESCE(quantidadeProduzida, 0) WHERE id = $3",
@@ -4609,6 +4777,7 @@ app.put('/pedidos/:id', async (req, res) => {
     }
 
     await client.query('COMMIT');
+    await fecharTrechos(trechosParaFechar, dataFechamentoTrechos);
 
     const itensSql = 'SELECT * FROM itens_pedidos WHERE pedido_id = $1';
     const itensResult = await client.query(itensSql, [id]);
