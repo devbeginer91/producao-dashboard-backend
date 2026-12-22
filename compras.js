@@ -1112,7 +1112,8 @@ const registrarSolicitacoes = (app, { db, agora, erro500 }) => {
 // o outro. Cada item vem numerado e com a referência da solicitação (S000123) e campos de preço
 // e prazo próprios; pagamento/frete/validade vêm uma vez só no fim. As observações das
 // solicitações são internas e NÃO vão no e-mail.
-const NOME_EMPRESA = 'DCA Chicotes Elétricos';
+// Nome vem de Configurações (cache em memória, atualizado ao salvar).
+const nomeEmpresa = () => require('./empresaConfig').obter().nome;
 const ABERTAS_PRA_COTACAO = ['aguardando_cotacao', 'em_cotacao'];
 
 const codigoEnvio = (envioId) => `COT-${String(envioId).padStart(6, '0')}`;
@@ -1127,7 +1128,7 @@ const formatarDataBr = (iso) => {
 // itens: [{ solicitacao, item, codigoNoFornecedor }]
 const montarEmailCotacao = ({ codigo, fornecedor, itens }) => {
   const resumo = itens.length === 1 ? itens[0].item.descricao : `${itens.length} itens`;
-  const assunto = `[${codigo}] Cotação ${NOME_EMPRESA} – ${resumo}`;
+  const assunto = `[${codigo}] Cotação ${nomeEmpresa()} – ${resumo}`;
   const blocos = itens.map(({ solicitacao, item, codigoNoFornecedor }, i) => [
     `ITEM ${i + 1} — Ref. ${referenciaSolicitacao(solicitacao.id)}`,
     `Produto: ${item.descricao}`,
@@ -1141,7 +1142,7 @@ const montarEmailCotacao = ({ codigo, fornecedor, itens }) => {
   const corpo = [
     `Prezado(a) ${fornecedor.contato || fornecedor.nome_fantasia || fornecedor.razao_social},`,
     '',
-    `A ${NOME_EMPRESA} solicita cotação para ${itens.length === 1 ? 'o item abaixo' : `os ${itens.length} itens abaixo`}.`,
+    `A ${nomeEmpresa()} solicita cotação para ${itens.length === 1 ? 'o item abaixo' : `os ${itens.length} itens abaixo`}.`,
     `Por favor, RESPONDA ESTE E-MAIL mantendo o assunto e preencha os campos de ${itens.length === 1 ? 'preço e prazo' : 'cada item'}:`,
     '',
     blocos.join('\n\n'),
@@ -1155,7 +1156,7 @@ const montarEmailCotacao = ({ codigo, fornecedor, itens }) => {
     `Código da cotação: ${codigo}`,
     '',
     'Atenciosamente,',
-    `Setor de Compras — ${NOME_EMPRESA}`,
+    `Setor de Compras — ${nomeEmpresa()}`,
   ].join('\n');
   return { assunto, corpo };
 };
@@ -1280,12 +1281,12 @@ const registrarCotacoes = (app, { db, agora, erro500, transporter, emailRemetent
         let status = 'enviada', erro = null, messageId = null;
         try {
           const info = await transporter.sendMail({
-            from: `"Compras ${NOME_EMPRESA}" <${emailRemetente}>`,
+            from: `"Compras ${nomeEmpresa()}" <${emailRemetente}>`,
             replyTo: emailRemetente,
             to: f.email,
             subject: assunto,
             text: corpo,
-            headers: { 'X-DCA-Cotacao': codigo },
+            headers: { 'X-Cotacao': codigo },
           });
           messageId = info?.messageId || null;
         } catch (e) {

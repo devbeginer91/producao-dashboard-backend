@@ -16,14 +16,26 @@ const firstNonEmpty = (cells) => {
 
 const ETAPA_RE = /^(\d+)\s*-?\s*ETAPA\s*-?\s*(.*)$/i;
 
-const KNOWN_HEADER_LABELS = {
+const KNOWN_HEADER_LABELS_FIXOS = {
   CLIENTE: 'cliente',
   'CODIGO DO ITEM CLIENTE': 'codigoItemCliente',
+  // Código interno: aceita o nome genérico, o das planilhas antigas e o rótulo de Configurações.
+  'CODIGO INTERNO': 'codigoDca',
   'CODIGO DCA': 'codigoDca',
 };
 
+// Montado a cada leitura para refletir o rótulo atual sem reiniciar o servidor.
+const knownHeaderLabels = () => {
+  const mapa = { ...KNOWN_HEADER_LABELS_FIXOS };
+  try {
+    const rotulo = normalize(require('./empresaConfig').obter().rotuloCodigoInterno);
+    if (rotulo && !mapa[rotulo]) mapa[rotulo] = 'codigoDca';
+  } catch (e) { /* sem config: usa só os fixos */ }
+  return mapa;
+};
+
 const IGNORED_LABELS = new Set([
-  'OS', 'QUANTIDADE', 'DATA INICIO', 'DATA',
+  'OS', 'OP', 'QUANTIDADE', 'DATA INICIO', 'DATA',
   'HORA INICIO:', 'HORA FIM:', 'HORA INICIO', 'HORA FIM', 'ORDEM DA ETAPA',
 ]);
 
@@ -33,6 +45,7 @@ const IGNORED_LABELS = new Set([
  * @param {string} filename nome original do arquivo, só pra referência no resultado
  */
 function parseChicoteWorkbook(buffer, filename) {
+  const KNOWN_HEADER_LABELS = knownHeaderLabels();
   const wb = XLSX.read(buffer, { type: 'buffer' });
   const sheet = wb.Sheets[wb.SheetNames[0]];
   const rows = XLSX.utils.sheet_to_json(sheet, { header: 1, defval: '', raw: false });

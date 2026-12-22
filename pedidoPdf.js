@@ -1,18 +1,26 @@
-// Pedido de compra em PDF (vai anexado no e-mail do pedido), no modelo do pedido que a DCA já usa:
-// cabeçalho com logo e dados da DCA, dados do fornecedor, condições, tabela de itens e totais.
-const path = require('path');
+// Pedido de compra em PDF (vai anexado no e-mail do pedido), no modelo do pedido da empresa:
+// cabeçalho com logo e dados da empresa, dados do fornecedor, condições, tabela de itens e totais.
 const PDFDocument = require('pdfkit');
+const empresaConfig = require('./empresaConfig');
 
-const EMPRESA = {
-  razao: 'DCA CHICOTES AUTOMOTIVOS E ELETRONICOS LTDA',
-  fone: '(54) 3222-9663',
-  endereco: 'Rua Antonio Rigotto, 1195 - Esplanada',
-  cidade: 'CEP 95096-140 - Caxias do Sul - RS',
-  cnpj: '28.192.838/0001-43',
-  ie: '029/0634784',
-  email: 'dca@dcachicoteseletricos.com.br',
+// Dados da empresa vêm de Configurações → "Dados para documentos" (lidos a cada PDF, então
+// uma alteração salva vale no próximo pedido sem reiniciar). Campo vazio = linha omitida.
+const dadosEmpresa = () => {
+  const c = empresaConfig.obter();
+  const logo = empresaConfig.obterLogo();
+  return {
+    razao: c.razaoSocial || c.nome,
+    nome: c.nome,
+    fone: c.telefone,
+    endereco: c.endereco,
+    cidade: c.cidade,
+    cnpj: c.cnpj,
+    ie: c.ie,
+    email: c.emailResposta,
+    // pdfkit só desenha PNG/JPG; logo em SVG fica de fora do PDF.
+    logo: logo && logo.mime !== 'image/svg+xml' ? logo.buf : null,
+  };
 };
-const LOGO = path.join(__dirname, 'assets', 'logo-dca.jpg');
 
 const num = (v, casas = 2, max = casas) =>
   Number(v || 0).toLocaleString('pt-BR', { minimumFractionDigits: casas, maximumFractionDigits: max });
@@ -44,6 +52,7 @@ const calcularValores = (d) => {
 // d = dados do pedido (ver buscarDadosPedido); codigo = PED-000123; emissao = 'AAAA-MM-DD...'
 const gerarPedidoPdf = (d, { codigo, emissao }) =>
   new Promise((resolve, reject) => {
+    const EMPRESA = dadosEmpresa();
     const doc = new PDFDocument({ size: 'A4', margin: 30, info: { Title: `Pedido de Compra ${codigo}`, Author: EMPRESA.razao } });
     const partes = [];
     doc.on('data', (p) => partes.push(p));
@@ -59,12 +68,16 @@ const gerarPedidoPdf = (d, { codigo, emissao }) =>
     };
 
     // ---- Cabeçalho ----
-    try { doc.image(LOGO, E, 30, { width: 125 }); } catch (e) { /* sem logo, segue */ }
+    let xEmp = E;
+    if (EMPRESA.logo) {
+      try { doc.image(EMPRESA.logo, E, 30, { fit: [125, 75] }); xEmp = 170; } catch (e) { /* logo ilegível, segue sem */ }
+    }
     doc.font('Helvetica-Bold').fontSize(8.5).fillColor('#000');
-    const xEmp = 170;
-    [EMPRESA.razao, `FONE ${EMPRESA.fone}`, EMPRESA.endereco.toUpperCase(), EMPRESA.cidade.toUpperCase(),
-      `CNPJ ${EMPRESA.cnpj}    INSC. ${EMPRESA.ie}`, `EMAIL: ${EMPRESA.email}`]
-      .forEach((t, i) => doc.text(t, xEmp, 32 + i * 12, { width: 230, lineBreak: false }));
+    const documento = [EMPRESA.cnpj && `CNPJ ${EMPRESA.cnpj}`, EMPRESA.ie && `INSC. ${EMPRESA.ie}`].filter(Boolean).join('    ');
+    [EMPRESA.razao.toUpperCase(), EMPRESA.fone && `FONE ${EMPRESA.fone}`, EMPRESA.endereco.toUpperCase(),
+      EMPRESA.cidade.toUpperCase(), documento, EMPRESA.email && `EMAIL: ${EMPRESA.email}`]
+      .filter(Boolean)
+      .forEach((t, i) => doc.text(t, xEmp, 32 + i * 12, { width: 400 - xEmp - 5, lineBreak: false, ellipsis: true }));
     doc.fontSize(13).text('PEDIDO DE COMPRA', 405, 34, { width: D - 405, align: 'right' });
     doc.fontSize(15).text(`Nº ${codigo}`, 405, 52, { width: D - 405, align: 'right' });
     doc.font('Helvetica').fontSize(10).text(`Emissão: ${dataBr(emissao)}`, 405, 76, { width: D - 405, align: 'right' });
@@ -185,7 +198,7 @@ const gerarPedidoPdf = (d, { codigo, emissao }) =>
       .text(t, E + 8, y + 8 + i * 15, { width: L - 16, align: 'center' }));
 
     doc.font('Helvetica').fontSize(7.5).fillColor('#555')
-      .text(`Setor de Compras — DCA Chicotes Elétricos · ${EMPRESA.email}`, E, doc.page.height - 45, { width: L, align: 'center', lineBreak: false });
+      .text(`Setor de Compras — ${EMPRESA.nome}${EMPRESA.email ? ` · ${EMPRESA.email}` : ''}`, E, doc.page.height - 45, { width: L, align: 'center', lineBreak: false });
 
     doc.end();
   });

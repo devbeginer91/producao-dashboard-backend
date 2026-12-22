@@ -9,6 +9,8 @@ const { Pool } = require('pg');
 const webpush = require('web-push');
 const { parseChicoteWorkbook } = require('./importParser');
 require('dotenv').config();
+const { gerarToken, exigirAuth } = require('./auth');
+const empresaConfig = require('./empresaConfig');
 const app = express();
 const PORT = process.env.PORT || 5000;
 
@@ -114,7 +116,7 @@ app.use(cors({
 app.use(express.json());
 
 app.get('/', (req, res) => {
-  res.send('Backend do Controle de Produção está ativo! Acesse a API em /pedidos ou o frontend em /dashboard.');
+  res.send('Backend ativo.');
 });
 
 app.use((req, res, next) => {
@@ -135,7 +137,9 @@ pool.connect((err) => {
     console.error('Erro ao conectar ao PostgreSQL:', err.message);
     process.exit(1);
   } else {
-    initializeDatabase();
+    initializeDatabase()
+      .then(() => empresaConfig.iniciar(db, { valoresIniciais: require('./empresaConfigInicial') }))
+      .catch((e) => console.error('Erro ao iniciar configuração da empresa:', e.message));
   }
 });
 
@@ -579,7 +583,7 @@ const montarEmail = (pedido, itens, observacao, quantidadesEditadas) => {
   const detalhesPedido = `
     Detalhes do Pedido:
     - Empresa: ${pedido.empresa || 'Não informado'}
-    - Número da OS: ${pedido.numeroOS || 'Não informado'}
+    - Número da ${empresaConfig.sigla()}: ${pedido.numeroOS || 'Não informado'}
     - Data de Entrada: ${pedido.dataEntrada ? new Date(pedido.dataEntrada).toLocaleDateString('pt-BR') : 'Não informado'}
     - Previsão de Entrega: ${pedido.previsaoEntrega ? new Date(pedido.previsaoEntrega).toLocaleDateString('pt-BR') : 'Não informado'}
     - Responsável: ${pedido.responsavel || 'Não informado'}
@@ -621,7 +625,7 @@ if (!process.env.AUTH_USERNAME || !process.env.AUTH_PASSWORD) {
 app.post('/login', (req, res) => {
   const { username, password } = req.body;
   if (username === process.env.AUTH_USERNAME && password === process.env.AUTH_PASSWORD) {
-    res.json({ success: true });
+    res.json({ success: true, token: gerarToken({ tipo: 'admin', id: 'admin', nome: username }) });
   } else {
     res.status(401).json({ success: false });
   }
@@ -748,7 +752,11 @@ app.post('/pcp/login', async (req, res) => {
     if (!senhaCorreta) {
       return res.status(401).json({ message: 'Usuário ou senha incorretos.' });
     }
-    res.json({ id: usuario.id, username: usuario.username, nome: usuario.nome });
+    // Token já sai pronto (mesmo mecanismo do admin); as rotas de PCP ainda não exigem.
+    res.json({
+      id: usuario.id, username: usuario.username, nome: usuario.nome,
+      token: gerarToken({ tipo: 'pcp', id: usuario.id, nome: usuario.nome }),
+    });
   } catch (error) {
     console.error('Erro ao autenticar PCP:', error.message);
     res.status(500).json({ message: 'Erro ao autenticar', error: error.message });
@@ -1040,7 +1048,8 @@ app.post('/colaboradores/login', async (req, res) => {
     if (!colaborador) {
       return res.status(401).json({ message: 'Matrícula ou senha incorretos.' });
     }
-    res.json(colaborador);
+    // Token já sai pronto (mesmo mecanismo do admin); as rotas de colaborador ainda não exigem.
+    res.json({ ...colaborador, token: gerarToken({ tipo: 'colaborador', id: colaborador.id, nome: colaborador.nome }) });
   } catch (error) {
     console.error('Erro ao autenticar colaborador:', error.message);
     res.status(500).json({ message: 'Erro ao autenticar', error: error.message });
@@ -1089,11 +1098,10 @@ app.post('/avisos-serao', async (req, res) => {
     const horarioLimiteFormatado = formatarDataHoraBR(horarioLimite);
 
     try {
-      const rawEmailTo = (process.env.EMAIL_TO || 'danielalves@dcachicoteseletricos.com.br').replace(/\s+/g, '');
-      const destinatarios = rawEmailTo.split(',').map((e) => e.trim()).filter((e) => e.length > 0 && e.includes('@'));
+      const destinatarios = empresaConfig.destinatariosAlerta();
       for (const destinatario of destinatarios) {
         await transporter.sendMail({
-          from: `"Controle de Produção" <${process.env.EMAIL_USER || 'dcashopecia@gmail.com'}>`,
+          ...empresaConfig.remetente(),
           to: destinatario,
           subject: `Novo aviso de serão — ${dataFormatada}`,
           text: `Um novo aviso de serão foi cadastrado.\n\nData do serão: ${dataFormatada}\nColaboradores podem responder até: ${horarioLimiteFormatado}`,
@@ -1652,7 +1660,7 @@ app.put('/pedidos/:id/faturar', async (req, res) => {
     }
 
     if (itensFaturados.length === 0) {
-      throw Object.assign(new Error('Não há itens prontos pra faturar nessa OS'), { status: 400 });
+      throw Object.assign(new Error(`Não há itens prontos pra faturar nessa ${empresaConfig.sigla()}`), { status: 400 });
     }
 
     await client.query('COMMIT');
@@ -1726,7 +1734,7 @@ app.delete('/pedidos/:id/faturamentos', async (req, res) => {
 
     const eventosResult = await client.query('DELETE FROM historico_faturamentos WHERE item_id = ANY($1::int[])', [itemIds]);
     if (eventosResult.rowCount === 0) {
-      throw Object.assign(new Error('Essa OS não tem faturamento pra desfazer'), { status: 400 });
+      throw Object.assign(new Error(`Essa ${empresaConfig.sigla()} não tem faturamento pra desfazer`), { status: 400 });
     }
     await client.query(
       `UPDATE itens_pedidos
@@ -1740,7 +1748,7 @@ app.delete('/pedidos/:id/faturamentos', async (req, res) => {
   } catch (error) {
     await client.query('ROLLBACK');
     console.error('Erro ao desfazer faturamento da OS:', error.message);
-    res.status(error.status || 500).json({ message: error.message || 'Erro ao desfazer faturamento da OS' });
+    res.status(error.status || 500).json({ message: error.message || `Erro ao desfazer faturamento da ${empresaConfig.sigla()}` });
   } finally {
     client.release();
   }
@@ -1986,7 +1994,7 @@ app.put('/pedidos/:id/prioridade', async (req, res) => {
       const pedido = await db.get('SELECT empresa, numeroOS FROM pedidos WHERE id = $1', [id]);
       await criarNotificacao({
         tipo: 'pcp_prioridade',
-        titulo: `OS ${pedido.numeroos} marcada como prioritária`,
+        titulo: `${empresaConfig.sigla()} ${pedido.numeroos} marcada como prioritária`,
         mensagem: pedido.empresa,
         rota: '/priorizar-producao',
       });
@@ -2012,7 +2020,7 @@ app.put('/pedidos/:id/ordem-prioridade', async (req, res) => {
       const pedido = await db.get('SELECT empresa, numeroOS FROM pedidos WHERE id = $1', [id]);
       await criarNotificacao({
         tipo: 'pcp_prioridade',
-        titulo: `Ordem de prioridade da OS ${pedido.numeroos} alterada`,
+        titulo: `Ordem de prioridade da ${empresaConfig.sigla()} ${pedido.numeroos} alterada`,
         mensagem: `${pedido.empresa} — posição ${ordemPrioridade}`,
         rota: '/priorizar-producao',
       });
@@ -3627,7 +3635,7 @@ app.post('/execucoes-etapa/iniciar', async (req, res) => {
       titulo: etapaMesclada
         ? `${colaborador?.nome || 'Colaborador'} iniciou "${etapa?.nome || 'etapa'}" mesclada com "${etapaMesclada.nome}"`
         : `${colaborador?.nome || 'Colaborador'} iniciou "${etapa?.nome || 'etapa'}"`,
-      mensagem: `${itemInfo.empresa} — OS ${itemInfo.numeroos} · ${itemInfo.codigodesenho}`,
+      mensagem: `${itemInfo.empresa} — ${empresaConfig.sigla()} ${itemInfo.numeroos} · ${itemInfo.codigodesenho}`,
       rota: '/',
     });
 
@@ -3653,11 +3661,10 @@ app.post('/execucoes-etapa/iniciar', async (req, res) => {
           quantidadeEntregue: i.quantidadeentregue,
         }));
         const emailText = montarEmail(pedidoFormatado, itensFormatados, 'Pedido movido para Em Andamento — colaborador iniciou a produção.', []);
-        const rawEmailTo = (process.env.EMAIL_TO || 'danielalves@dcachicoteseletricos.com.br').replace(/\s+/g, '');
-        const destinatarios = rawEmailTo.split(',').map((e) => e.trim()).filter((e) => e.length > 0 && e.includes('@'));
+        const destinatarios = empresaConfig.destinatariosAlerta();
         for (const destinatario of destinatarios) {
           await transporter.sendMail({
-            from: `"Controle de Produção" <${process.env.EMAIL_USER || 'dcashopecia@gmail.com'}>`,
+            ...empresaConfig.remetente(),
             to: destinatario,
             subject: `Atualização de Pedido ${pedidoFormatado.numeroOS} - Status: andamento`,
             text: emailText,
@@ -3932,7 +3939,7 @@ app.put('/execucoes-etapa/:id/concluir', async (req, res) => {
       tipo: 'etapa_concluida',
       titulo: `${colaborador?.nome || 'Colaborador'} concluiu "${nomeEtapaTitulo}"${principal.etapaCompleta ? '' : ' (parcial)'}`,
       mensagem: principal.itemInfo
-        ? `${principal.itemInfo.empresa} — OS ${principal.itemInfo.numeroos} · ${principal.itemInfo.codigodesenho} — ${quantidadeProduzida} peça(s) feita(s)${principal.etapaCompleta ? '' : `, restam ${principal.restante}`}.`
+        ? `${principal.itemInfo.empresa} — ${empresaConfig.sigla()} ${principal.itemInfo.numeroos} · ${principal.itemInfo.codigodesenho} — ${quantidadeProduzida} peça(s) feita(s)${principal.etapaCompleta ? '' : `, restam ${principal.restante}`}.`
         : `${quantidadeProduzida} peça(s) feita(s).`,
       rota: '/',
     });
@@ -4010,7 +4017,7 @@ app.post('/execucoes-etapa/concluir-direto', async (req, res) => {
     await criarNotificacao({
       tipo: 'etapa_concluida',
       titulo: `"${etapa?.nome || 'Etapa'}" concluída pelo admin em nome de ${colaborador?.nome || 'colaborador'}${etapaCompleta ? '' : ' (parcial)'}`,
-      mensagem: `${itemInfo.empresa} — OS ${itemInfo.numeroos} · ${itemInfo.codigodesenho} — ${quantidadeProduzida} peça(s) feita(s)${etapaCompleta ? '' : `, restam ${restante}`}.`,
+      mensagem: `${itemInfo.empresa} — ${empresaConfig.sigla()} ${itemInfo.numeroos} · ${itemInfo.codigodesenho} — ${quantidadeProduzida} peça(s) feita(s)${etapaCompleta ? '' : `, restam ${restante}`}.`,
       rota: '/',
     });
 
@@ -4925,7 +4932,7 @@ app.post('/enviar-email', async (req, res) => {
   const { pedido, observacao, quantidadesEditadas } = req.body;
 
   if (!pedido || !pedido.numeroOS) {
-    return res.status(400).json({ message: 'Dados do pedido inválidos ou número da OS não fornecido' });
+    return res.status(400).json({ message: `Dados do pedido inválidos ou número da ${empresaConfig.sigla()} não fornecido` });
   }
 
   const pedidoFormatado = {
@@ -4940,20 +4947,16 @@ app.post('/enviar-email', async (req, res) => {
 
   const emailText = montarEmail(pedidoFormatado, pedidoFormatado.itens || [], observacao, quantidadesEditadas);
 
-  const rawEmailTo = (process.env.EMAIL_TO || 'danielalves@dcachicoteseletricos.com.br').replace(/\s+/g, '');
-  const destinatarios = rawEmailTo
-    .split(',')
-    .map(email => email.trim())
-    .filter(email => email.length > 0 && email.includes('@'));
+  const destinatarios = empresaConfig.destinatariosAlerta();
 
   if (destinatarios.length === 0) {
-    return res.status(400).json({ message: 'Nenhum destinatário válido encontrado em EMAIL_TO' });
+    return res.status(400).json({ message: 'Nenhum e-mail de alerta configurado (Configurações → E-mails de alerta).' });
   }
 
   try {
     for (const [index, destinatario] of destinatarios.entries()) {
       const mailOptions = {
-        from: `"Controle de Produção" <${process.env.EMAIL_USER || 'dcashopecia@gmail.com'}>`,
+        ...empresaConfig.remetente(),
         to: destinatario,
         subject,
         text: emailText,
@@ -4975,7 +4978,7 @@ app.post('/enviar-email', async (req, res) => {
     await criarNotificacao({
       tipo: 'pedido',
       titulo: subject,
-      mensagem: `${pedidoFormatado.empresa || ''} — OS ${pedidoFormatado.numeroOS}`.trim(),
+      mensagem: `${pedidoFormatado.empresa || ''} — ${empresaConfig.sigla()} ${pedidoFormatado.numeroOS}`.trim(),
       rota: rotaPorStatus[pedidoFormatado.status] || '/',
     });
 
@@ -4989,6 +4992,24 @@ app.post('/enviar-email', async (req, res) => {
         mensagem: `${pedidoFormatado.empresa || ''}: ${itensProntosParaFaturar.map((i) => i.codigoDesenho).join(', ')}`,
         rota: `/financeiro/${encodeURIComponent(pedidoFormatado.empresa || '')}`,
       });
+
+      // E-mail ao financeiro só se o campo estiver preenchido em Configurações;
+      // vazio = comportamento antigo (só a notificação acima).
+      const emailFinanceiro = empresaConfig.obter().emailFinanceiro;
+      if (emailFinanceiro) {
+        const linhas = itensProntosParaFaturar.map((i) =>
+          `- ${i.codigoDesenho}: ${i.quantidadeEntregue} entregue(s) de ${i.quantidadePedido}`);
+        try {
+          await transporter.sendMail({
+            ...empresaConfig.remetente(),
+            to: emailFinanceiro,
+            subject: `Itens prontos pra faturar — Pedido ${pedidoFormatado.numeroOS}`,
+            text: `Cliente: ${pedidoFormatado.empresa || 'Não informado'}\n${empresaConfig.sigla()}: ${pedidoFormatado.numeroOS}\n\nItens com entrega lançada e valor cadastrado:\n${linhas.join('\n')}`,
+          });
+        } catch (e) {
+          console.error('Erro ao enviar e-mail ao financeiro:', e.message);
+        }
+      }
     }
 
     res.status(200).json({ message: 'E-mails enviados com sucesso' });
@@ -5002,6 +5023,8 @@ app.post('/enviar-email', async (req, res) => {
 const { registrarCompras } = require('./compras');
 registrarCompras(app, { db, pool, formatDateToLocalISO, transporter, emailRemetente: process.env.EMAIL_USER, criarNotificacao });
 const { registrarMetaFaturamento } = require('./metaFaturamento');
+// Configurações da empresa (nome, logo, e-mails…) — leitura/gravação só para admin.
+empresaConfig.registrarEmpresaConfig(app, { exigirAuth });
 registrarMetaFaturamento(app, { db, formatDateToLocalISO });
 
 app.listen(PORT, '0.0.0.0', () => {

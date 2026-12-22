@@ -209,7 +209,8 @@ const SCHEMA_EXTRACAO = {
   additionalProperties: false,
 };
 
-const INSTRUCOES_IA = `Você lê respostas de fornecedores a pedidos de cotação do setor de Compras da DCA Chicotes Elétricos (fabricante de chicotes elétricos) e extrai os valores para um comparativo.
+// Função (não constante) porque o nome da empresa vem de Configurações e pode mudar sem reiniciar.
+const instrucoesIA = () => `Você lê respostas de fornecedores a pedidos de cotação do setor de Compras da empresa ${nomeEmpresa()} e extrai os valores para um comparativo.
 
 Você recebe a lista dos itens que foram pedidos naquele e-mail, cada um com a referência (S000123), a descrição, a quantidade e a unidade, e depois a resposta do fornecedor (texto do e-mail e, às vezes, anexos como PDF, imagem ou planilha).
 
@@ -283,7 +284,7 @@ const extrairComIA = async ({ clienteIA, envio, itensPedidos, email }) => {
     max_tokens: 16000,
     ...(comFallback ? { betas: ['server-side-fallback-2026-07-01'], fallbacks: 'default' } : {}),
     output_config: { effort: 'medium', format: { type: 'json_schema', schema: SCHEMA_EXTRACAO } },
-    system: INSTRUCOES_IA,
+    system: instrucoesIA(),
     messages: [{ role: 'user', content: [...blocos, { type: 'text', text: texto }] }],
   });
 
@@ -328,7 +329,8 @@ const buscarEmailsCandidatos = async ({ criarClienteImap, desde, ehCandidato }) 
 };
 
 // ---------- Pedido de compra (e-mail ao fornecedor aprovado) ----------
-const NOME_EMPRESA = 'DCA Chicotes Elétricos';
+// Nome vem de Configurações (cache em memória, atualizado ao salvar).
+const nomeEmpresa = () => require('./empresaConfig').obter().nome;
 const codigoPedido = (cotacaoId) => `PED-${String(cotacaoId).padStart(6, '0')}`;
 const moedaBr = (v) => (v == null ? '—' : Number(v).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL', minimumFractionDigits: 2, maximumFractionDigits: 4 }));
 const dataBr = (iso) => {
@@ -351,7 +353,7 @@ const montarEmailPedido = (d) => {
   const precoFinal = calcularPrecoFinal(d);
   const total = precoFinal == null ? null : Math.round(precoFinal * Number(d.quantidade) * 100) / 100;
   const prazo = d.prazo_entrega_dias == null ? null : d.prazo_entrega_dias === 0 ? 'pronta entrega' : `${d.prazo_entrega_dias} dia(s)`;
-  const assunto = `[${codigo}] Pedido de Compra ${NOME_EMPRESA} – ${d.descricao}`;
+  const assunto = `[${codigo}] Pedido de Compra ${nomeEmpresa()} – ${d.descricao}`;
   const corpo = [
     `Prezado(a) ${d.contato || d.nome_fantasia || d.razao_social},`,
     '',
@@ -368,7 +370,7 @@ const montarEmailPedido = (d) => {
     'Por favor, CONFIRME O RECEBIMENTO deste pedido respondendo este e-mail.',
     '',
     'Atenciosamente,',
-    `Setor de Compras — ${NOME_EMPRESA}`,
+    `Setor de Compras — ${nomeEmpresa()}`,
   ].filter((l) => l !== null).join('\n');
   return { codigo, assunto, corpo };
 };
@@ -792,13 +794,13 @@ const registrarRespostas = (app, { db, agora, erro500, contaImap, criarClienteIm
     } else {
       try {
         const info = await transporter.sendMail({
-          from: `"Compras ${NOME_EMPRESA}" <${emailRemetente}>`,
+          from: `"Compras ${nomeEmpresa()}" <${emailRemetente}>`,
           replyTo: emailRemetente,
           to: d.fornecedor_email,
           subject: assunto,
           text: corpo,
           attachments: [{ filename: `Pedido de Compra ${codigo}.pdf`, content: await gerarPedidoPdf(d, { codigo, emissao }), contentType: 'application/pdf' }],
-          headers: { 'X-DCA-Pedido': codigo },
+          headers: { 'X-Pedido-Compra': codigo },
         });
         messageId = info?.messageId || null;
       } catch (e) {
